@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <ItemGroup>
-    <ProjectReference Include="..\..\src\AntigravityRedirector.Core\AntigravityRedirector.Core.csproj" />
+    <ProjectReference Include="..\..\src_csharp\AntigravityRedirector.Core\AntigravityRedirector.Core.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

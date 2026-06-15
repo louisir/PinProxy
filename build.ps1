@@ -10,8 +10,8 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$trayProject = Join-Path $repoRoot "src/AntigravityRedirector.Tray/AntigravityRedirector.Tray.csproj"
-$winDivertProject = Join-Path $repoRoot "src/AntigravityRedirector.WinDivert/AntigravityRedirector.WinDivert.csproj"
+$trayProject = Join-Path $repoRoot "src_csharp/AntigravityRedirector.Tray/AntigravityRedirector.Tray.csproj"
+$winDivertProject = Join-Path $repoRoot "src_csharp/AntigravityRedirector.WinDivert/AntigravityRedirector.WinDivert.csproj"
 $testProject = Join-Path $repoRoot "tests/AntigravityRedirector.Tests/AntigravityRedirector.Tests.csproj"
 $runtime = "win-x64"
 
@@ -53,8 +53,7 @@ function Invoke-PublishProject {
         -c $Configuration `
         -r $runtime `
         --self-contained true `
-        -p:PublishSingleFile=true `
-        -p:IncludeNativeLibrariesForSelfExtract=true `
+        -p:PublishSingleFile=false `
         -p:DebugType=None `
         -p:DebugSymbols=false `
         -p:PublishSymbols=false `
@@ -115,6 +114,10 @@ function New-PortablePackage {
         [string]$OutputDirectory
     )
 
+    if (Test-Path -LiteralPath $OutputDirectory) {
+        Remove-Item -LiteralPath $OutputDirectory -Recurse -Force
+    }
+
     New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
 
     Invoke-PublishProject -Project $trayProject -OutputDirectory $OutputDirectory
@@ -151,6 +154,9 @@ function New-PortablePackage {
         "- antigravity-redirector-tray.exe",
         "- antigravity-redirector-windivert.exe",
         "",
+        "Publish layout:",
+        "Self-contained folder publish. The two executables share the runtime files in this directory.",
+        "",
         "WinDivert runtime:",
         "Place official WinDivert.dll and WinDivert64.sys next to antigravity-redirector-windivert.exe if they are not already included."
     )
@@ -162,14 +168,6 @@ function New-PortablePackage {
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
     $zipPath = Join-Path $packageDir "antigravity-redirector-$runtime-$stamp.zip"
     Compress-Archive -Path (Join-Path $OutputDirectory "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
-
-    $latestZipPath = Join-Path $packageDir "antigravity-redirector-$runtime-latest.zip"
-    try {
-        Copy-Item -LiteralPath $zipPath -Destination $latestZipPath -Force
-    }
-    catch {
-        Write-Warning "Could not update latest portable zip: $($_.Exception.Message)"
-    }
 
     Write-Host "Portable directory: $OutputDirectory"
     Write-Host "Portable zip: $zipPath"

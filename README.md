@@ -4,10 +4,20 @@ Antigravity Redirector 是一个 Windows 托盘进程代理工具，用来把 Go
 
 ## 当前方案
 
-当前只保留两个组件：
+当前有两套源码：
+
+- `src_csharp`: C#/.NET 实现，维护成本低，portable 体积较大。
+- `src_cplusplus`: 原生 C++/Win32 实现，体积更小，仍使用相同的 WinDivert 后端思路。
+
+C# 版本包含两个组件：
 
 - `antigravity-redirector-tray.exe`: 系统托盘 UI，右键菜单里勾选需要走代理的进程。
 - `antigravity-redirector-windivert.exe`: 本仓库实现的 WinDivert TCP IPv4 后端。
+
+C++ 版本包含两个组件：
+
+- `antigravity-redirector-tray-native.exe`
+- `antigravity-redirector-windivert-native.exe`
 
 已删除旧的环境变量 `launch` 启动器方案，也不再封装第三方进程代理工具。
 
@@ -36,14 +46,21 @@ Antigravity Redirector 是一个 Windows 托盘进程代理工具，用来把 Go
 .\antigravity-redirector-tray.exe
 ```
 
+原生 C++ 包对应启动：
+
+```powershell
+.\antigravity-redirector-tray-native.exe
+```
+
+托盘程序默认嵌入 `requireAdministrator` manifest，启动时会请求 UAC 管理员权限；WinDivert 后端由托盘启动并继承该权限。
+native C++ 版本默认勾选 `启动托盘时自动启用 native 后端`，首次启动托盘后会自动拉起后端。
+
 右键托盘图标：
 
 - 在 `走代理的进程` 里勾选 `Antigravity IDE.exe`、`language_server_windows_x64.exe` 等进程。
 - 如进程尚未运行，用 `手动添加进程名...` 添加 exe 名。
 - 设置 `代理端点`，默认是 `socks5://127.0.0.1:10808`。
 - 点击 `启用自研 WinDivert 后端`。
-
-WinDivert 后端需要管理员权限；如果提示权限不足，用菜单里的 `以管理员身份重启托盘程序`。
 
 托盘配置保存到：
 
@@ -82,6 +99,8 @@ WinDivert64.sys
 
 ## 构建和打包
 
+C#/.NET 版本：
+
 ```powershell
 .\build.ps1
 ```
@@ -90,25 +109,24 @@ WinDivert64.sys
 
 - Release 构建托盘程序和自研 WinDivert 后端。
 - 运行测试。
-- 发布 self-contained portable 目录。
+- 发布 self-contained folder portable 目录。
 - 排除 PDB/符号文件。
 - 打入 `WinDivert.dll` 和 `WinDivert64.sys`。
-- 生成 timestamp zip 和 `latest` zip。
+- 生成带时间戳的 zip。
 
 输出位置：
 
 ```text
 artifacts\portable\antigravity-redirector-win-x64-<timestamp>\
 artifacts\packages\antigravity-redirector-win-x64-<timestamp>.zip
-artifacts\packages\antigravity-redirector-win-x64-latest.zip
 ```
 
-portable 目录里只应包含这两个 exe：
+portable 目录里会包含这两个 exe：
 
 - `antigravity-redirector-tray.exe`
 - `antigravity-redirector-windivert.exe`
 
-另有文档、manifest 和 WinDivert runtime 文件。
+另有共享 .NET/WindowsDesktop runtime 文件、文档、manifest 和 WinDivert runtime 文件。两个 exe 共用同一目录下的 runtime 文件，不再各自打成巨大的 single-file。
 
 只编译和测试、不打包：
 
@@ -120,6 +138,19 @@ portable 目录里只应包含这两个 exe：
 
 ```powershell
 .\build.ps1 -PublishDir artifacts\portable\manual
+```
+
+原生 C++ 版本：
+
+```powershell
+.\build-cplusplus.ps1
+```
+
+输出位置：
+
+```text
+artifacts\portable-native\antigravity-redirector-native-win-x64-<timestamp>\
+artifacts\packages\antigravity-redirector-native-win-x64-<timestamp>.zip
 ```
 
 ## 后端干跑

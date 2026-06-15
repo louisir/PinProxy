@@ -2,6 +2,12 @@
 [Oo]bj/
 artifacts/
 TestResults/
+CMakeUserPresets.json
+CMakeCache.txt
+CMakeFiles/
+cmake-build-*/
+out/
+*.obj
 
 .vs/
 .idea/
@@ -17,4 +23,6 @@ TestResults/
 
 antigravity-redirector.json
 tray-config.json
+powershell.cmd
 tools/windivert/runtime/
+tools/windivert/sdk/
