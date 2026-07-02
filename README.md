@@ -99,6 +99,8 @@ WinDivert64.sys
 
 ## 构建和打包
 
+发布规则和交付边界见 [RELEASE.md](RELEASE.md)。
+
 C#/.NET 版本：
 
 ```powershell

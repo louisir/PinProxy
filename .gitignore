@@ -1,6 +1,10 @@
 [Bb]in/
 [Oo]bj/
 artifacts/
+*.zip
+*.7z
+*.tar
+*.tar.gz
 TestResults/
 CMakeUserPresets.json
 CMakeCache.txt

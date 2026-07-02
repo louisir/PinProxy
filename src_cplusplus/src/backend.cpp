@@ -12,6 +12,17 @@ constexpr int kLayerNetwork = 0;
 constexpr int kWinDivertShutdownBoth = 0x3;
 constexpr size_t kMtuMax = 40 + 0xFFFF;
 
+std::wstring format_win32_error_with_code(DWORD error) {
+    return format_win32_error(error) + L" (" + std::to_wstring(error) + L")";
+}
+
+bool should_retry_windivert_open(DWORD error) {
+    return error == ERROR_SERVICE_DISABLED ||
+        error == ERROR_SERVICE_MARKED_FOR_DELETE ||
+        error == ERROR_SERVICE_REQUEST_TIMEOUT ||
+        error == ERROR_SERVICE_DATABASE_LOCKED;
+}
+
 struct WinDivertAddress {
     int64_t timestamp;
     uint32_t flags;
@@ -720,11 +731,26 @@ public:
             return 20;
         }
 
-        HANDLE handle = api_.open("outbound and ip and tcp", kLayerNetwork, 123, 0);
+        DWORD open_error = 0;
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        for (int attempt = 1; attempt <= 8; ++attempt) {
+            handle = api_.open("outbound and ip and tcp", kLayerNetwork, 123, 0);
+            if (handle != INVALID_HANDLE_VALUE) {
+                break;
+            }
+
+            open_error = GetLastError();
+            if (!should_retry_windivert_open(open_error) || attempt == 8) {
+                break;
+            }
+
+            log_.warn(L"WinDivertOpen failed, retrying: " + format_win32_error_with_code(open_error));
+            Sleep(750);
+        }
+
         if (handle == INVALID_HANDLE_VALUE) {
-            auto error = GetLastError();
-            log_.error(L"WinDivertOpen failed: " + format_win32_error(error));
-            return error == ERROR_ACCESS_DENIED ? 5 : 11;
+            log_.error(L"WinDivertOpen failed: " + format_win32_error_with_code(open_error));
+            return open_error == ERROR_ACCESS_DENIED ? 5 : 11;
         }
         auto close_handle = std::unique_ptr<void, std::function<void(void*)>>(handle, [this](void* h) {
             api_.close(reinterpret_cast<HANDLE>(h));

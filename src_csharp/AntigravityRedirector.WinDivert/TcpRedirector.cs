@@ -6,6 +6,12 @@ namespace AntigravityRedirector.WinDivert;
 
 internal sealed class TcpRedirector : IDisposable
 {
+    private const int ErrorAccessDenied = 5;
+    private const int ErrorServiceRequestTimeout = 1053;
+    private const int ErrorServiceDatabaseLocked = 1055;
+    private const int ErrorServiceDisabled = 1058;
+    private const int ErrorServiceMarkedForDelete = 1072;
+
     private readonly RedirectorSettings _settings;
     private readonly HashSet<string> _selectedProcessNames;
     private readonly HashSet<string> _directProcessNames;
@@ -60,7 +66,7 @@ internal sealed class TcpRedirector : IDisposable
     {
         var filter = "outbound and ip and tcp";
         _settings.Log.Info($"opening WinDivert with filter: {filter}");
-        var handle = WinDivertNative.WinDivertOpen(filter, WinDivertNative.LayerNetwork, 123, 0);
+        var handle = OpenWinDivertWithRetry(filter, cancellationToken);
         if (handle == WinDivertNative.InvalidHandleValue)
         {
             throw WinDivertNative.LastError();
@@ -283,6 +289,43 @@ internal sealed class TcpRedirector : IDisposable
         {
             WinDivertNative.WinDivertClose(handle);
         }
+    }
+
+    private IntPtr OpenWinDivertWithRetry(string filter, CancellationToken cancellationToken)
+    {
+        var handle = WinDivertNative.InvalidHandleValue;
+        Win32Exception? lastError = null;
+
+        for (var attempt = 1; attempt <= 8; attempt++)
+        {
+            handle = WinDivertNative.WinDivertOpen(filter, WinDivertNative.LayerNetwork, 123, 0);
+            if (handle != WinDivertNative.InvalidHandleValue)
+            {
+                return handle;
+            }
+
+            lastError = WinDivertNative.LastError();
+            if (!ShouldRetryWinDivertOpen(lastError.NativeErrorCode) || attempt == 8)
+            {
+                throw lastError;
+            }
+
+            _settings.Log.Warn($"WinDivertOpen failed, retrying: {lastError.Message} ({lastError.NativeErrorCode})");
+            if (cancellationToken.WaitHandle.WaitOne(TimeSpan.FromMilliseconds(750)))
+            {
+                throw new OperationCanceledException(cancellationToken);
+            }
+        }
+
+        throw lastError ?? new Win32Exception(ErrorAccessDenied);
+    }
+
+    private static bool ShouldRetryWinDivertOpen(int errorCode)
+    {
+        return errorCode is ErrorServiceDisabled
+            or ErrorServiceMarkedForDelete
+            or ErrorServiceRequestTimeout
+            or ErrorServiceDatabaseLocked;
     }
 
     public void Dispose()

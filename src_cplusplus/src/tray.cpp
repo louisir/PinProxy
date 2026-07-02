@@ -344,6 +344,7 @@ public:
     int run(HINSTANCE instance) {
         instance_ = instance;
         config_ = load_tray_config();
+        taskbar_created_message_ = RegisterWindowMessageW(L"TaskbarCreated");
 
         WNDCLASSW wc{};
         wc.lpfnWndProc = wnd_proc;
@@ -352,7 +353,7 @@ public:
         RegisterClassW(&wc);
 
         hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"Antigravity Redirector Native", 0,
-            0, 0, 0, 0, HWND_MESSAGE, nullptr, instance_, this);
+            0, 0, 0, 0, nullptr, nullptr, instance_, this);
         if (!hwnd_) {
             return 1;
         }
@@ -370,7 +371,6 @@ public:
         }
 
         backend_.stop();
-        stop_windivert_service_if_idle();
         Shell_NotifyIconW(NIM_DELETE, &nid_);
         return 0;
     }
@@ -391,6 +391,11 @@ private:
     }
 
     LRESULT handle(UINT message, WPARAM wparam, LPARAM lparam) {
+        if (taskbar_created_message_ != 0 && message == taskbar_created_message_) {
+            add_tray_icon();
+            return 0;
+        }
+
         if (message == kTrayMessage) {
             if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU) {
                 show_menu();
@@ -407,7 +412,6 @@ private:
                 DWORD code = 0;
                 GetExitCodeProcess(backend_.pi.hProcess, &code);
                 backend_.close_handles();
-                stop_windivert_service_if_idle();
                 if (!exiting_) {
                     std::wstring message_text = L"native WinDivert 后端已退出，退出码 " + std::to_wstring(code);
                     nid_.uFlags = NIF_INFO;
@@ -427,10 +431,14 @@ private:
     }
 
     void add_tray_icon() {
-        icon_ = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APP));
         if (!icon_) {
-            icon_ = LoadIconW(nullptr, IDI_SHIELD);
+            icon_ = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APP));
+            if (!icon_) {
+                icon_ = LoadIconW(nullptr, IDI_SHIELD);
+            }
         }
+
+        nid_ = {};
         nid_.cbSize = sizeof(nid_);
         nid_.hWnd = hwnd_;
         nid_.uID = 1;
@@ -438,7 +446,11 @@ private:
         nid_.uCallbackMessage = kTrayMessage;
         nid_.hIcon = icon_;
         wcscpy_s(nid_.szTip, L"Antigravity Redirector Native");
-        Shell_NotifyIconW(NIM_ADD, &nid_);
+        if (!Shell_NotifyIconW(NIM_ADD, &nid_)) {
+            Shell_NotifyIconW(NIM_MODIFY, &nid_);
+        }
+        nid_.uVersion = NOTIFYICON_VERSION_4;
+        Shell_NotifyIconW(NIM_SETVERSION, &nid_);
     }
 
     void show_menu() {
@@ -714,7 +726,6 @@ private:
 
     void stop_backend() {
         backend_.stop();
-        stop_windivert_service_if_idle();
     }
 
     void restart_as_admin() {
@@ -742,6 +753,7 @@ private:
     TrayConfig config_;
     BackendProcess backend_;
     std::map<UINT, std::wstring> process_commands_;
+    UINT taskbar_created_message_ = 0;
     bool exiting_ = false;
 };
 
