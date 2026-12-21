@@ -462,9 +462,19 @@ public:
             auto route = address.outbound() && !address.ipv6()
                 ? flow_map_.route(*parsed, settings_, [this, &stopping](const FlowTuple& tuple) {
                     if (stopping) return std::optional<ProcessOwner>{};
-                    return find_owner(tuple, log_);
+                    auto owner = find_owner(tuple, log_);
+                    if (settings_.test_net) {
+                        log_.info(L"TEST-NET owner " + tuple_text(tuple) + L" " +
+                            (owner ? owner->name : L"unresolved"));
+                    }
+                    return owner;
                 })
                 : Route::direct;
+            if (settings_.test_net && parsed->syn()) {
+                log_.info(std::wstring(parsed->ack() ? L"TEST-NET SYN-ACK " : L"TEST-NET SYN ") +
+                    tuple_text(original_tuple) + (route == Route::reflected ? L" reflected " :
+                    route == Route::direct ? L" direct " : L" dropped ") + tuple_text(parsed->tuple()));
+            }
             if (route == Route::drop) {
                 continue;
             }

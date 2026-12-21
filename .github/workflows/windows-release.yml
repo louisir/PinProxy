@@ -28,7 +28,12 @@ jobs:
           python -X utf8 tests/windows/verify_package.py $zip.FullName 'artifacts/verify/应用 目录' --commit $env:GITHUB_SHA
       - name: Exercise the driver and both upstream protocols on a single TEST-NET address
         run: |
+          Get-NetFirewallProfile -PolicyStore ActiveStore | Format-Table Name,Enabled,DefaultInboundAction
           python -B -X utf8 tests/windows/driver_test.py 'artifacts/verify/应用 目录' artifacts/cplusplus/windows-ci/Release/PinProxy.TestClient.exe
+      - name: Inspect TEST-NET drops
+        if: failure()
+        run: |
+          Get-WinEvent -FilterHashtable @{LogName='Security'; Id=5152,5157; StartTime=(Get-Date).AddMinutes(-3)} -ErrorAction Ignore | Where-Object { $_.Message -match '203\.0\.113\.7' } | Select-Object -First 2 -ExpandProperty Message
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: PinProxy-win-x64

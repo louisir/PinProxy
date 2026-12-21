@@ -49,6 +49,7 @@ def guard(directory):
             data = packet[:size.value]
             tcp = (data[0] & 15) * 4
             if data[tcp + 13] & 0x12 == 2:
+                print("TEST-NET direct SYN to port", struct.unpack_from("!H", data, tcp + 2)[0], flush=True)
                 direct.put(struct.unpack_from("!H", data, tcp + 2)[0])
 
     worker = threading.Thread(target=receive, daemon=True)
@@ -120,7 +121,7 @@ def backend(directory, scheme, endpoint, reflect_port, selected):
         check("ip.DstAddr == 203.0.113.7" in text, "wrong capture filter")
         check(all(x.name in text for x in selected), "missing selected process")
     except Exception:
-        print(log.read_text(encoding="utf-8", errors="replace")[-5000:])
+        print(log.read_text(encoding="utf-8", errors="replace")[:5000])
         raise
     finally:
         kernel.CloseHandle(stop)
@@ -158,8 +159,9 @@ def test(directory, probe):
                         def send(port):
                             subprocess.run([selected[port % 2], str(port)], timeout=15, check=True,
                                            creationflags=subprocess.CREATE_NO_WINDOW)
+                        send(ports[0])
                         with ThreadPoolExecutor(max_workers=8) as pool:
-                            list(pool.map(send, ports))
+                            list(pool.map(send, ports[1:]))
                         replies = [proxy.completed.get(timeout=2) for _ in ports]
                         check(set(replies) == set(ports), f"wrong target or payload {replies}")
                         check(direct.empty(), "selected connection unexpectedly went direct")
