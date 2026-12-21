@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <filter id="tileShadow" x="-10%" y="-8%" width="120%" height="124%">
+      <feDropShadow dx="0" dy="4.5" stdDeviation="5" flood-color="#030C10" flood-opacity="0.36"/>
+    </filter>
+    <filter id="glyphShadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="4" stdDeviation="3.5" flood-color="#030E14" flood-opacity="0.42"/>
+    </filter>
+
+    <linearGradient id="bgGrad" x1="12%" y1="8%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#0D9488"/>
+      <stop offset="50%" stop-color="#0F5C60"/>
+      <stop offset="100%" stop-color="#071D2A"/>
+    </linearGradient>
+
+    <radialGradient id="ambientGlow" cx="72%" cy="31%" r="44%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0"/>
+    </radialGradient>
+
+    <linearGradient id="rimGrad" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#99F6E4" stop-opacity="0.48"/>
+      <stop offset="65%" stop-color="#99F6E4" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#99F6E4" stop-opacity="0.12"/>
+    </linearGradient>
+
+    <linearGradient id="switchGrad" x1="22%" y1="70%" x2="80%" y2="30%">
+      <stop offset="0%" stop-color="#C4FAF0"/>
+      <stop offset="65%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FFFFFF"/>
+    </linearGradient>
+
+    <linearGradient id="rivetGrad" x1="25%" y1="0%" x2="75%" y2="100%">
+      <stop offset="0%" stop-color="#FEF394"/>
+      <stop offset="45%" stop-color="#FBBF24"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+
+    <mask id="rivetHoleMask">
+      <rect x="0" y="0" width="256" height="256" fill="#FFFFFF"/>
+      <circle cx="74.42" cy="168.18" r="10.26" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <!-- 1. Emerald-Teal Squircle Tile -->
+  <g filter="url(#tileShadow)">
+    <rect x="14" y="12" width="228" height="228" rx="51.3" fill="url(#bgGrad)"/>
+    <rect x="14" y="12" width="228" height="228" rx="51.3" fill="url(#ambientGlow)"/>
+    <rect x="15.25" y="13.25" width="225.5" height="225.5" rx="50.0" fill="none" stroke="url(#rimGrad)" stroke-width="2.5"/>
+  </g>
+
+  <!-- 2. Unpinned Direct Bypass Rail -->
+  <line x1="92.66" y1="168.18" x2="192.98" y2="168.18"
+        stroke="#99F6E4" stroke-opacity="0.34" stroke-width="17.33" stroke-linecap="round"/>
+
+  <!-- 3. Elevated Proxy Track Switch & Arrow -->
+  <g filter="url(#glyphShadow)" fill="none" stroke="url(#switchGrad)" stroke-width="22.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 74.42 168.18 L 118.04 100.02 A 37.62 37.62 0 0 1 149.73 82.68 L 195.26 82.68"/>
+    <polyline points="164.25,51.67 195.26,82.68 164.25,113.69"/>
+  </g>
+
+  <!-- 4. Golden-Amber Pin Rivet Stud -->
+  <g filter="url(#glyphShadow)">
+    <circle cx="74.42" cy="168.18" r="27.82" fill="#08262E"/>
+    <circle cx="74.42" cy="168.18" r="27.82" fill="url(#rivetGrad)" mask="url(#rivetHoleMask)"/>
+  </g>
+</svg>
