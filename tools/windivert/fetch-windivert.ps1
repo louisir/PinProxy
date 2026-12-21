@@ -16,7 +16,7 @@ elseif (-not [System.IO.Path]::IsPathRooted($OutputDir)) {
 
 $archiveName = "WinDivert-$Version-$Variant.zip"
 $url = "https://github.com/basil00/WinDivert/releases/download/v$Version/$archiveName"
-$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) "antigravity-windivert-$([guid]::NewGuid().ToString('N'))"
+$tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) "PinProxy-windivert-$([guid]::NewGuid().ToString('N'))"
 $archivePath = Join-Path $tempRoot $archiveName
 $extractDir = Join-Path $tempRoot "extract"
 

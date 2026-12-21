@@ -1,3 +1,15 @@
 #pragma once
 
 #define IDI_APP 101
+#define IDD_PROCESSES 102
+#define IDD_INPUT 103
+#define IDC_SEARCH 1001
+#define IDC_REFRESH 1002
+#define IDC_LIST 1003
+#define IDC_MANUAL 1004
+#define IDC_ADD 1005
+#define IDC_CLEAR 1006
+#define IDC_COUNT 1007
+#define IDC_LABEL 1008
+#define IDC_INPUT 1009
+#define IDC_SELECTED_ONLY 1010

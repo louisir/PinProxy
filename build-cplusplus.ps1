@@ -66,7 +66,7 @@ function Resolve-WinDivertRuntimeDirectory {
 }
 
 if ([string]::IsNullOrWhiteSpace($BuildDir)) {
-    $BuildDir = Join-Path $repoRoot "artifacts/cplusplus/build"
+    $BuildDir = Join-Path $repoRoot "artifacts/cplusplus/PinProxy"
 }
 else {
     $BuildDir = Resolve-OutputPath -Path $BuildDir
@@ -74,26 +74,32 @@ else {
 
 Invoke-Checked { cmake -S $sourceDir -B $BuildDir -G "Visual Studio 18 2026" -A x64 }
 Invoke-Checked { cmake --build $BuildDir --config $Configuration --parallel }
+Invoke-Checked { ctest --test-dir $BuildDir -C $Configuration --output-on-failure --no-tests=error }
 
 if (-not $NoPortable) {
     if ([string]::IsNullOrWhiteSpace($PublishDir)) {
         $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-        $PublishDir = Join-Path $repoRoot "artifacts/portable-native/antigravity-redirector-native-$runtime-$stamp"
+        $PublishDir = Join-Path $repoRoot "artifacts/portable-native/PinProxy-$runtime-$stamp"
     }
     else {
         $PublishDir = Resolve-OutputPath -Path $PublishDir
     }
 
-    if (Test-Path -LiteralPath $PublishDir) {
-        Remove-Item -LiteralPath $PublishDir -Recurse -Force
+    $windivertToolDir = Resolve-WinDivertRuntimeDirectory
+    if ((Test-Path -LiteralPath $PublishDir) -and (Get-ChildItem -LiteralPath $PublishDir -Force | Select-Object -First 1)) {
+        throw "Choose an empty publish directory: $PublishDir"
     }
     New-Item -ItemType Directory -Force -Path $PublishDir | Out-Null
 
     $exeDir = Join-Path $BuildDir $Configuration
-    Copy-Item -LiteralPath (Join-Path $exeDir "antigravity-redirector-tray-native.exe") -Destination $PublishDir -Force
-    Copy-Item -LiteralPath (Join-Path $exeDir "antigravity-redirector-windivert-native.exe") -Destination $PublishDir -Force
+    foreach ($name in @("PinProxy.exe", "PinProxy.WinDivert.exe")) {
+        $file = Get-Item -LiteralPath (Join-Path $exeDir $name)
+        if ($file.VersionInfo.ProductName -ne "PinProxy" -or $file.VersionInfo.OriginalFilename -ne $name) {
+            throw "Unexpected executable metadata: $name"
+        }
+        Copy-Item -LiteralPath $file.FullName -Destination $PublishDir
+    }
 
-    $windivertToolDir = Resolve-WinDivertRuntimeDirectory
     Copy-Item -LiteralPath (Join-Path $windivertToolDir "WinDivert.dll") -Destination $PublishDir -Force
     Copy-Item -LiteralPath (Join-Path $windivertToolDir "WinDivert64.sys") -Destination $PublishDir -Force
     if (Test-Path -LiteralPath (Join-Path $windivertToolDir "WinDivert-runtime-manifest.txt")) {
@@ -105,14 +111,14 @@ if (-not $NoPortable) {
     Copy-Item -LiteralPath (Join-Path $repoRoot "tools/windivert/README.md") -Destination (Join-Path $PublishDir "WINDIVERT-RUNTIME.txt") -Force
 
     $manifest = @(
-        "Antigravity Redirector native portable package",
+        "PinProxy native portable package",
         "BuiltAt=$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss zzz'))",
         "Configuration=$Configuration",
         "Runtime=$runtime",
         "",
         "Executables:",
-        "- antigravity-redirector-tray-native.exe",
-        "- antigravity-redirector-windivert-native.exe",
+        "- PinProxy.exe",
+        "- PinProxy.WinDivert.exe",
         "",
         "Publish layout:",
         "Native C++ executables with official WinDivert runtime files."
@@ -122,7 +128,7 @@ if (-not $NoPortable) {
     $packageDir = Join-Path $repoRoot "artifacts/packages"
     New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
     $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
-    $zipPath = Join-Path $packageDir "antigravity-redirector-native-$runtime-$stamp.zip"
+    $zipPath = Join-Path $packageDir "PinProxy-$runtime-$stamp.zip"
     Compress-Archive -Path (Join-Path $PublishDir "*") -DestinationPath $zipPath -CompressionLevel Optimal -Force
 
     Write-Host "Native portable directory: $PublishDir"

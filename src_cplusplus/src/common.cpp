@@ -1,16 +1,10 @@
 #include "common.hpp"
 
-#include <commctrl.h>
-#include <psapi.h>
-
-namespace agr {
+namespace pinproxy {
 namespace {
 
-constexpr wchar_t kAntigravityProcesses[] =
-    L"Antigravity.exe;Antigravity IDE.exe;language_server.exe;language_server_windows.exe;language_server_windows_x64.exe;node.exe;agy.exe";
-
 constexpr wchar_t kDirectProcesses[] =
-    L"v2rayN.exe;wv2ray.exe;v2ray.exe;xray.exe;sing-box.exe;antigravity-redirector-tray.exe;antigravity-redirector-windivert.exe;antigravity-redirector-tray-native.exe;antigravity-redirector-windivert-native.exe";
+    L"v2rayN.exe;wv2ray.exe;v2ray.exe;xray.exe;sing-box.exe;PinProxy.exe;PinProxy.WinDivert.exe";
 
 std::wstring read_text_file(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
@@ -22,11 +16,21 @@ std::wstring read_text_file(const std::filesystem::path& path) {
     return widen_utf8(bytes);
 }
 
-void write_text_file(const std::filesystem::path& path, const std::wstring& text) {
-    std::filesystem::create_directories(path.parent_path());
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+bool write_text_file(const std::filesystem::path& path, const std::wstring& text) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
+    auto pending = path;
+    pending += L".tmp";
+    std::ofstream file(pending, std::ios::binary | std::ios::trunc);
     auto bytes = narrow_utf8(text);
     file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    file.close();
+    if (file && MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        return true;
+    }
+    std::filesystem::remove(pending, ec);
+    return false;
 }
 
 std::map<std::wstring, std::wstring> parse_key_values(const std::wstring& text) {
@@ -58,9 +62,10 @@ std::wstring basename_from_path(const std::wstring& path) {
 } // namespace
 
 std::wstring to_lower(std::wstring value) {
-    std::transform(value.begin(), value.end(), value.begin(), [](wchar_t ch) {
-        return static_cast<wchar_t>(towlower(ch));
-    });
+    if (!value.empty()) {
+        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, value.data(),
+            static_cast<int>(value.size()), value.data(), static_cast<int>(value.size()), nullptr, nullptr, 0);
+    }
     return value;
 }
 
@@ -75,16 +80,21 @@ std::wstring trim(std::wstring value) {
 
 std::wstring normalize_process_name(std::wstring value) {
     value = trim(value);
-    if (value.empty()) {
+    if (value.size() >= 2 && value.front() == L'"' && value.back() == L'"') {
+        value = value.substr(1, value.size() - 2);
+    }
+    if (value.find_first_of(L"\";<>|*?") != std::wstring::npos ||
+        std::any_of(value.begin(), value.end(), [](wchar_t ch) { return ch < 32; })) {
         return {};
     }
-
+    value = basename_from_path(value);
     auto lower = to_lower(value);
-    if (lower.size() < 4 || lower.substr(lower.size() - 4) != L".exe") {
-        value += L".exe";
+    if (value.empty() || value.front() == L' ' || value.back() == L' ' || value.back() == L'.' ||
+        value.find(L':') != std::wstring::npos || lower == L".exe") {
+        return {};
     }
-
-    return value;
+    if (!lower.ends_with(L".exe")) value += L".exe";
+    return value.size() <= 255 ? value : L"";
 }
 
 std::vector<std::wstring> split_process_names(const std::wstring& value) {
@@ -121,23 +131,43 @@ std::wstring join_process_names(const std::set<std::wstring>& names) {
     return result;
 }
 
-std::set<std::wstring> default_antigravity_processes() {
-    auto values = split_process_names(kAntigravityProcesses);
-    return {values.begin(), values.end()};
-}
-
 std::set<std::wstring> direct_processes() {
     auto values = split_process_names(kDirectProcesses);
     return {values.begin(), values.end()};
 }
 
-std::vector<RunningProcess> enumerate_running_processes() {
-    std::map<std::wstring, uint32_t> counts;
-    auto excluded = direct_processes();
-    std::set<std::wstring> excluded_lower;
-    for (const auto& name : excluded) {
-        excluded_lower.insert(to_lower(name));
+bool is_direct_process(const std::wstring& name) {
+    static const auto direct = [] {
+        std::set<std::wstring> result;
+        for (const auto& item : direct_processes()) result.insert(to_lower(item));
+        return result;
+    }();
+    return direct.contains(to_lower(normalize_process_name(name)));
+}
+
+bool parse_process_selection(const std::wstring& value, std::set<std::wstring>& names, std::wstring& error) {
+    std::wistringstream input(value);
+    std::wstring item;
+    std::set<std::wstring> parsed, seen;
+    while (std::getline(input, item, L';')) {
+        if (trim(item).empty()) continue;
+        auto name = normalize_process_name(item);
+        if (name.empty()) {
+            error = L"进程名无效，请输入程序文件名或路径。";
+            return false;
+        }
+        if (is_direct_process(name)) {
+            error = name + L" 必须直连，不能加入代理列表。";
+            return false;
+        }
+        if (seen.insert(to_lower(name)).second) parsed.insert(name);
     }
+    names = std::move(parsed);
+    return true;
+}
+
+std::vector<RunningProcess> enumerate_running_processes() {
+    std::map<std::wstring, RunningProcess> counts;
 
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snapshot == INVALID_HANDLE_VALUE) {
@@ -149,8 +179,10 @@ std::vector<RunningProcess> enumerate_running_processes() {
     if (Process32FirstW(snapshot, &entry)) {
         do {
             auto name = normalize_process_name(entry.szExeFile);
-            if (!name.empty() && !excluded_lower.contains(to_lower(name))) {
-                counts[name]++;
+            if (!name.empty() && !is_direct_process(name) && entry.th32ProcessID > 4) {
+                auto& process = counts[to_lower(name)];
+                process.name = name;
+                ++process.count;
             }
         } while (Process32NextW(snapshot, &entry));
     }
@@ -159,8 +191,8 @@ std::vector<RunningProcess> enumerate_running_processes() {
 
     std::vector<RunningProcess> result;
     result.reserve(counts.size());
-    for (const auto& [name, count] : counts) {
-        result.push_back({name, count});
+    for (const auto& [key, process] : counts) {
+        result.push_back(process);
     }
     return result;
 }
@@ -169,14 +201,14 @@ std::filesystem::path app_data_dir() {
     wchar_t* raw = nullptr;
     std::filesystem::path result;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &raw)) && raw) {
-        result = std::filesystem::path(raw) / L"AntigravityRedirector";
+        result = std::filesystem::path(raw) / L"PinProxy";
         CoTaskMemFree(raw);
         return result;
     }
 
     wchar_t buffer[MAX_PATH]{};
     GetEnvironmentVariableW(L"APPDATA", buffer, static_cast<DWORD>(std::size(buffer)));
-    return std::filesystem::path(buffer) / L"AntigravityRedirector";
+    return std::filesystem::path(buffer) / L"PinProxy";
 }
 
 std::filesystem::path native_config_path() {
@@ -187,18 +219,9 @@ std::filesystem::path native_backend_log_path() {
     return app_data_dir() / L"native-windivert-backend.log";
 }
 
-TrayConfig load_tray_config() {
+TrayConfig load_tray_config(const std::filesystem::path& path) {
     TrayConfig config;
-    config.selected_processes = default_antigravity_processes();
-
-    auto text = read_text_file(native_config_path());
-    if (text.empty()) {
-        save_tray_config(config);
-        return config;
-    }
-
-    auto values = parse_key_values(text);
-    auto legacy_config = !values.contains(L"configversion");
+    auto values = parse_key_values(read_text_file(path));
     if (values.contains(L"proxy")) {
         config.proxy = values[L"proxy"];
     }
@@ -206,40 +229,32 @@ TrayConfig load_tray_config() {
         config.auto_start_backend = values[L"autostartbackend"] == L"1";
     }
     if (values.contains(L"reflectionport")) {
-        auto port = std::wcstoul(values[L"reflectionport"].c_str(), nullptr, 10);
-        if (port > 0 && port <= 65535) {
-            config.reflection_port = static_cast<uint16_t>(port);
-        }
-    }
-    if (values.contains(L"backendpath")) {
-        config.backend_path = values[L"backendpath"];
-    }
-    if (values.contains(L"windivertdir")) {
-        config.windivert_dir = values[L"windivertdir"];
+        parse_port(values[L"reflectionport"], config.reflection_port);
     }
     if (values.contains(L"processes")) {
-        auto names = split_process_names(values[L"processes"]);
-        config.selected_processes = {names.begin(), names.end()};
-    }
-
-    if (legacy_config) {
-        config.auto_start_backend = true;
-        save_tray_config(config);
+        std::wstring error;
+        parse_process_selection(values[L"processes"], config.selected_processes, error);
     }
 
     return config;
 }
 
-void save_tray_config(const TrayConfig& config) {
+bool save_tray_config(const TrayConfig& config, const std::filesystem::path& path) {
     std::wostringstream output;
-    output << L"configVersion=2\n";
+    output << L"configVersion=1\n";
     output << L"proxy=" << config.proxy << L"\n";
     output << L"autoStartBackend=" << (config.auto_start_backend ? L"1" : L"0") << L"\n";
     output << L"reflectionPort=" << config.reflection_port << L"\n";
-    output << L"backendPath=" << config.backend_path << L"\n";
-    output << L"windivertDir=" << config.windivert_dir << L"\n";
     output << L"processes=" << join_process_names(config.selected_processes) << L"\n";
-    write_text_file(native_config_path(), output.str());
+    return write_text_file(path, output.str());
+}
+
+bool parse_port(const std::wstring& value, uint16_t& port) {
+    if (value.empty() || value.size() > 5 || value.find_first_not_of(L"0123456789") != std::wstring::npos) return false;
+    auto number = std::wcstoul(value.c_str(), nullptr, 10);
+    if (number == 0 || number > 65535) return false;
+    port = static_cast<uint16_t>(number);
+    return true;
 }
 
 bool parse_proxy_endpoint(const std::wstring& text, ProxyEndpoint& endpoint, std::wstring& error) {
@@ -266,23 +281,32 @@ bool parse_proxy_endpoint(const std::wstring& text, ProxyEndpoint& endpoint, std
         return false;
     }
 
-    auto port = std::wcstoul(rest.substr(colon + 1).c_str(), nullptr, 10);
-    if (port == 0 || port > 65535) {
+    uint16_t port;
+    if (!parse_port(rest.substr(colon + 1), port)) {
         error = L"Proxy endpoint port is invalid.";
         return false;
     }
 
-    endpoint.scheme = scheme;
-    endpoint.host = rest.substr(0, colon);
-    if (endpoint.host.size() >= 2 && endpoint.host.front() == L'[' && endpoint.host.back() == L']') {
-        endpoint.host = endpoint.host.substr(1, endpoint.host.size() - 2);
+    auto host = rest.substr(0, colon);
+    if (host.front() == L'[' && host.back() == L']') {
+        host = host.substr(1, host.size() - 2);
+        IN6_ADDR ipv6{};
+        if (InetPtonW(AF_INET6, host.c_str(), &ipv6) != 1) {
+            error = L"Invalid IPv6 proxy host.";
+            return false;
+        }
+    } else if (host.find_first_of(L"\"'@:/\\?#[]<>| \t\r\n") != std::wstring::npos ||
+               host.find(L'\0') != std::wstring::npos) {
+        error = L"Invalid host. Use host:port without credentials or a URL path.";
+        return false;
     }
-    endpoint.port = static_cast<uint16_t>(port);
+    endpoint = {scheme, host, port};
     return true;
 }
 
 std::wstring proxy_to_string(const ProxyEndpoint& endpoint) {
-    return endpoint.scheme + L"://" + endpoint.host + L":" + std::to_wstring(endpoint.port);
+    auto host = endpoint.host.find(L':') == std::wstring::npos ? endpoint.host : L"[" + endpoint.host + L"]";
+    return endpoint.scheme + L"://" + host + L":" + std::to_wstring(endpoint.port);
 }
 
 bool is_administrator() {
@@ -414,7 +438,8 @@ void Log::write(const wchar_t* level, const std::wstring& message) {
     auto line = std::wstring(prefix) + message + L"\n";
     std::lock_guard lock(mutex_);
     if (!path_.empty()) {
-        std::filesystem::create_directories(path_.parent_path());
+        std::error_code ec;
+        std::filesystem::create_directories(path_.parent_path(), ec);
         std::ofstream file(path_, std::ios::binary | std::ios::app);
         auto bytes = narrow_utf8(line);
         file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
@@ -431,4 +456,4 @@ WinsockRuntime::~WinsockRuntime() {
     WSACleanup();
 }
 
-} // namespace agr
+} // namespace pinproxy

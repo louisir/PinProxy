@@ -7,7 +7,7 @@ WinDivert.dll
 WinDivert64.sys
 ```
 
-Put both files next to `antigravity-redirector-windivert.exe` in the publish directory.
+Put both files next to `PinProxy.WinDivert.exe` in the publish directory.
 
 This repository intentionally does not vendor third-party binaries. Download WinDivert only from the official project/release source, verify the archive hash according to your local security policy, then copy the two files manually.
 

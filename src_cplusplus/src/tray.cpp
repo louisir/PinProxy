@@ -3,32 +3,31 @@
 #include "../resources/resource.h"
 
 #include <commctrl.h>
-#include <cstdlib>
+#include "dialogs.hpp"
+
+#pragma comment(linker, "/manifestdependency:\"type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 namespace {
 
-using namespace agr;
+using namespace pinproxy;
 
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kTimerBackend = 1;
 
 constexpr UINT kCmdToggleBackend = 100;
 constexpr UINT kCmdRestartBackend = 101;
-constexpr UINT kCmdRefresh = 102;
-constexpr UINT kCmdAddProcess = 103;
+constexpr UINT kCmdSelectProcesses = 102;
 constexpr UINT kCmdClearProcesses = 104;
 constexpr UINT kCmdSetProxy = 105;
 constexpr UINT kCmdToggleAutoStart = 106;
 constexpr UINT kCmdSetPort = 107;
 constexpr UINT kCmdOpenLog = 108;
 constexpr UINT kCmdOpenConfig = 109;
-constexpr UINT kCmdRestartAdmin = 110;
 constexpr UINT kCmdExit = 111;
-constexpr UINT kCmdProcessBase = 1000;
-constexpr UINT kMenuGetHmenu = 0x01E1;
 
 struct BackendProcess {
     PROCESS_INFORMATION pi{};
+    HANDLE job = nullptr;
     HANDLE stop_event = nullptr;
     std::wstring stop_event_name;
 
@@ -55,18 +54,25 @@ struct BackendProcess {
             CloseHandle(stop_event);
             stop_event = nullptr;
         }
+        if (job) {
+            CloseHandle(job);
+            job = nullptr;
+        }
         stop_event_name.clear();
     }
 
-    bool create_stop_event() {
-        if (stop_event) {
-            CloseHandle(stop_event);
-            stop_event = nullptr;
+    bool prepare() {
+        close_handles();
+        job = CreateJobObjectW(nullptr, nullptr);
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
+            return false;
         }
-        stop_event_name = L"Local\\AntigravityRedirectorNativeStop_" +
+        stop_event_name = L"Local\\PinProxyNativeStop_" +
             std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
         stop_event = CreateEventW(nullptr, TRUE, FALSE, stop_event_name.c_str());
-        return stop_event != nullptr;
+        return stop_event != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
     }
 
     void stop() {
@@ -83,262 +89,6 @@ struct BackendProcess {
     }
 };
 
-bool query_service_status(SC_HANDLE service, SERVICE_STATUS_PROCESS& status) {
-    DWORD needed = 0;
-    return QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-        reinterpret_cast<LPBYTE>(&status), sizeof(status), &needed) == TRUE;
-}
-
-void stop_windivert_service_if_idle() {
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (!scm) {
-        return;
-    }
-    auto close_scm = std::unique_ptr<void, std::function<void(void*)>>(scm, [](void* h) {
-        CloseServiceHandle(reinterpret_cast<SC_HANDLE>(h));
-    });
-
-    SC_HANDLE service = OpenServiceW(scm, L"WinDivert", SERVICE_STOP | SERVICE_QUERY_STATUS);
-    if (!service) {
-        return;
-    }
-    auto close_service = std::unique_ptr<void, std::function<void(void*)>>(service, [](void* h) {
-        CloseServiceHandle(reinterpret_cast<SC_HANDLE>(h));
-    });
-
-    SERVICE_STATUS_PROCESS status{};
-    if (!query_service_status(service, status) || status.dwCurrentState == SERVICE_STOPPED) {
-        return;
-    }
-
-    if (status.dwCurrentState != SERVICE_STOP_PENDING) {
-        SERVICE_STATUS stop_status{};
-        if (!ControlService(service, SERVICE_CONTROL_STOP, &stop_status) &&
-            GetLastError() != ERROR_SERVICE_NOT_ACTIVE) {
-            return;
-        }
-    }
-
-    auto deadline = GetTickCount64() + 5000;
-    do {
-        Sleep(100);
-        if (!query_service_status(service, status)) {
-            return;
-        }
-        if (status.dwCurrentState == SERVICE_STOPPED) {
-            return;
-        }
-    } while (GetTickCount64() < deadline);
-}
-
-class InputDialog {
-public:
-    static std::optional<std::wstring> show(HWND owner, const std::wstring& title, const std::wstring& label, const std::wstring& initial) {
-        InputDialog dialog(owner, title, label, initial);
-        return dialog.run();
-    }
-
-private:
-    InputDialog(HWND owner, std::wstring title, std::wstring label, std::wstring initial)
-        : owner_(owner), title_(std::move(title)), label_(std::move(label)), value_(std::move(initial)) {}
-
-    std::optional<std::wstring> run() {
-        register_class();
-        EnableWindow(owner_, FALSE);
-        hwnd_ = CreateWindowExW(WS_EX_DLGMODALFRAME, L"AgrNativeInputDialog", title_.c_str(),
-            WS_CAPTION | WS_SYSMENU | WS_POPUP, CW_USEDEFAULT, CW_USEDEFAULT, 440, 150,
-            owner_, nullptr, GetModuleHandleW(nullptr), this);
-        if (!hwnd_) {
-            EnableWindow(owner_, TRUE);
-            return std::nullopt;
-        }
-
-        ShowWindow(hwnd_, SW_SHOW);
-        UpdateWindow(hwnd_);
-
-        MSG msg{};
-        while (!done_ && GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            if (!IsDialogMessageW(hwnd_, &msg)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        EnableWindow(owner_, TRUE);
-        SetForegroundWindow(owner_);
-        return accepted_ ? std::optional<std::wstring>(value_) : std::nullopt;
-    }
-
-    static void register_class() {
-        static bool registered = false;
-        if (registered) {
-            return;
-        }
-        WNDCLASSW wc{};
-        wc.lpfnWndProc = wnd_proc;
-        wc.hInstance = GetModuleHandleW(nullptr);
-        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        wc.lpszClassName = L"AgrNativeInputDialog";
-        RegisterClassW(&wc);
-        registered = true;
-    }
-
-    static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-        auto* self = reinterpret_cast<InputDialog*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (message == WM_NCCREATE) {
-            auto* create = reinterpret_cast<CREATESTRUCTW*>(lparam);
-            self = reinterpret_cast<InputDialog*>(create->lpCreateParams);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
-            self->hwnd_ = hwnd;
-        }
-        if (!self) {
-            return DefWindowProcW(hwnd, message, wparam, lparam);
-        }
-        return self->handle(message, wparam, lparam);
-    }
-
-    LRESULT handle(UINT message, WPARAM wparam, LPARAM) {
-        switch (message) {
-        case WM_CREATE:
-            CreateWindowW(L"STATIC", label_.c_str(), WS_CHILD | WS_VISIBLE, 14, 14, 390, 22, hwnd_, nullptr, nullptr, nullptr);
-            edit_ = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", value_.c_str(),
-                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 14, 42, 400, 24, hwnd_, reinterpret_cast<HMENU>(1), nullptr, nullptr);
-            CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 244, 82, 78, 28, hwnd_, reinterpret_cast<HMENU>(IDOK), nullptr, nullptr);
-            CreateWindowW(L"BUTTON", L"取消", WS_CHILD | WS_VISIBLE, 336, 82, 78, 28, hwnd_, reinterpret_cast<HMENU>(IDCANCEL), nullptr, nullptr);
-            SendMessageW(edit_, EM_SETSEL, 0, -1);
-            SetFocus(edit_);
-            return 0;
-        case WM_COMMAND:
-            if (LOWORD(wparam) == IDOK) {
-                wchar_t buffer[2048]{};
-                GetWindowTextW(edit_, buffer, static_cast<int>(std::size(buffer)));
-                value_ = buffer;
-                accepted_ = true;
-                done_ = true;
-                DestroyWindow(hwnd_);
-                return 0;
-            }
-            if (LOWORD(wparam) == IDCANCEL) {
-                accepted_ = false;
-                done_ = true;
-                DestroyWindow(hwnd_);
-                return 0;
-            }
-            break;
-        case WM_CLOSE:
-            accepted_ = false;
-            done_ = true;
-            DestroyWindow(hwnd_);
-            return 0;
-        }
-        return DefWindowProcW(hwnd_, message, wparam, 0);
-    }
-
-    HWND owner_ = nullptr;
-    HWND hwnd_ = nullptr;
-    HWND edit_ = nullptr;
-    std::wstring title_;
-    std::wstring label_;
-    std::wstring value_;
-    bool accepted_ = false;
-    bool done_ = false;
-};
-
-class MenuScrollAccelerator {
-public:
-    MenuScrollAccelerator() {
-        previous_ = current_;
-        current_ = this;
-        hook_ = SetWindowsHookExW(WH_MSGFILTER, hook_proc, nullptr, GetCurrentThreadId());
-    }
-
-    ~MenuScrollAccelerator() {
-        if (hook_) {
-            UnhookWindowsHookEx(hook_);
-        }
-        current_ = previous_;
-    }
-
-    MenuScrollAccelerator(const MenuScrollAccelerator&) = delete;
-    MenuScrollAccelerator& operator=(const MenuScrollAccelerator&) = delete;
-
-private:
-    static LRESULT CALLBACK hook_proc(int code, WPARAM wparam, LPARAM lparam) {
-        if (code >= 0 && wparam == MSGF_MENU && current_) {
-            auto* message = reinterpret_cast<MSG*>(lparam);
-            if (message && message->message == WM_LBUTTONDOWN) {
-                current_->accelerate_at_cursor(false);
-            } else if (message && message->message == WM_MOUSEMOVE && (GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
-                current_->accelerate_at_cursor(true);
-            }
-        }
-        return CallNextHookEx(nullptr, code, wparam, lparam);
-    }
-
-    void accelerate_at_cursor(bool throttle) {
-        auto now = std::chrono::steady_clock::now();
-        if (throttle && now - last_accelerated_ < std::chrono::milliseconds(90)) {
-            return;
-        }
-
-        POINT cursor{};
-        if (!GetCursorPos(&cursor)) {
-            return;
-        }
-
-        HWND menu_window = menu_window_from_point(cursor);
-        if (!menu_window) {
-            return;
-        }
-
-        RECT rect{};
-        if (!GetWindowRect(menu_window, &rect)) {
-            return;
-        }
-
-        auto menu = reinterpret_cast<HMENU>(SendMessageW(menu_window, kMenuGetHmenu, 0, 0));
-        if (!menu || MenuItemFromPoint(menu_window, menu, cursor) >= 0) {
-            return;
-        }
-
-        constexpr LONG kArrowBandPixels = 28;
-        const auto key = cursor.y <= rect.top + kArrowBandPixels
-            ? VK_UP
-            : (cursor.y >= rect.bottom - kArrowBandPixels ? VK_DOWN : 0);
-        if (!key) {
-            return;
-        }
-
-        last_accelerated_ = now;
-        for (int i = 0; i < 2; ++i) {
-            PostMessageW(menu_window, WM_KEYDOWN, key, 0);
-            PostMessageW(menu_window, WM_KEYUP, key, 0);
-        }
-    }
-
-    static HWND menu_window_from_point(POINT point) {
-        HWND hwnd = WindowFromPoint(point);
-        while (hwnd) {
-            wchar_t class_name[32]{};
-            GetClassNameW(hwnd, class_name, static_cast<int>(std::size(class_name)));
-            if (wcscmp(class_name, L"#32768") == 0) {
-                return hwnd;
-            }
-            hwnd = GetParent(hwnd);
-        }
-        return nullptr;
-    }
-
-    HHOOK hook_ = nullptr;
-    MenuScrollAccelerator* previous_ = nullptr;
-    std::chrono::steady_clock::time_point last_accelerated_{};
-
-    static thread_local MenuScrollAccelerator* current_;
-};
-
-thread_local MenuScrollAccelerator* MenuScrollAccelerator::current_ = nullptr;
-
 class TrayApp {
 public:
     int run(HINSTANCE instance) {
@@ -349,10 +99,10 @@ public:
         WNDCLASSW wc{};
         wc.lpfnWndProc = wnd_proc;
         wc.hInstance = instance_;
-        wc.lpszClassName = L"AntigravityRedirectorNativeTray";
+        wc.lpszClassName = L"PinProxyNativeTray";
         RegisterClassW(&wc);
 
-        hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"Antigravity Redirector Native", 0,
+        hwnd_ = CreateWindowExW(0, wc.lpszClassName, L"PinProxy", 0,
             0, 0, 0, 0, nullptr, nullptr, instance_, this);
         if (!hwnd_) {
             return 1;
@@ -360,7 +110,7 @@ public:
 
         add_tray_icon();
         SetTimer(hwnd_, kTimerBackend, 1000, nullptr);
-        if (config_.auto_start_backend) {
+        if (config_.auto_start_backend && !config_.selected_processes.empty()) {
             start_backend();
         }
 
@@ -396,8 +146,8 @@ private:
             return 0;
         }
 
-        if (message == kTrayMessage) {
-            if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU) {
+        if (message == kTrayMessage && IsWindowEnabled(hwnd_)) {
+            if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU || LOWORD(lparam) == NIN_KEYSELECT) {
                 show_menu();
             }
             return 0;
@@ -413,13 +163,13 @@ private:
                 GetExitCodeProcess(backend_.pi.hProcess, &code);
                 backend_.close_handles();
                 if (!exiting_) {
-                    std::wstring message_text = L"native WinDivert 后端已退出，退出码 " + std::to_wstring(code);
+                    std::wstring message_text = L"代理后端已退出，退出码 " + std::to_wstring(code);
                     nid_.uFlags = NIF_INFO;
-                    wcscpy_s(nid_.szInfoTitle, L"Antigravity Redirector");
+                    wcscpy_s(nid_.szInfoTitle, L"PinProxy");
                     wcscpy_s(nid_.szInfo, message_text.c_str());
                     nid_.dwInfoFlags = NIIF_WARNING;
                     Shell_NotifyIconW(NIM_MODIFY, &nid_);
-                    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
                 }
             }
             return 0;
@@ -432,7 +182,8 @@ private:
 
     void add_tray_icon() {
         if (!icon_) {
-            icon_ = LoadIconW(instance_, MAKEINTRESOURCEW(IDI_APP));
+            icon_ = static_cast<HICON>(LoadImageW(instance_, MAKEINTRESOURCEW(IDI_APP), IMAGE_ICON,
+                GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
             if (!icon_) {
                 icon_ = LoadIconW(nullptr, IDI_SHIELD);
             }
@@ -442,10 +193,10 @@ private:
         nid_.cbSize = sizeof(nid_);
         nid_.hWnd = hwnd_;
         nid_.uID = 1;
-        nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid_.uCallbackMessage = kTrayMessage;
         nid_.hIcon = icon_;
-        wcscpy_s(nid_.szTip, L"Antigravity Redirector Native");
+        wcscpy_s(nid_.szTip, L"PinProxy");
         if (!Shell_NotifyIconW(NIM_ADD, &nid_)) {
             Shell_NotifyIconW(NIM_MODIFY, &nid_);
         }
@@ -454,90 +205,89 @@ private:
     }
 
     void show_menu() {
-        process_commands_.clear();
         HMENU menu = CreatePopupMenu();
-
-        auto status = backend_.running() ? L"Native WinDivert 后端运行中" : L"Native WinDivert 后端未运行";
-        AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, status);
+        bool running = backend_.running();
+        bool empty = config_.selected_processes.empty();
+        auto status = std::wstring(running ? L"PinProxy · 代理运行中" : L"PinProxy · 代理未启用") +
+            L" · 已选 " + std::to_wstring(config_.selected_processes.size()) + L" 项";
+        AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, status.c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_STRING | (backend_.running() ? MF_CHECKED : 0), kCmdToggleBackend, L"启用 native WinDivert 后端");
-        AppendMenuW(menu, MF_STRING | (backend_.running() ? 0 : MF_GRAYED), kCmdRestartBackend, L"重启 native WinDivert 后端");
-        if (!is_administrator()) {
-            AppendMenuW(menu, MF_STRING, kCmdRestartAdmin, L"以管理员身份重启托盘程序");
-        }
-
+        AppendMenuW(menu, MF_STRING, kCmdSelectProcesses, L"选择代理进程…");
+        AppendMenuW(menu, MF_STRING | (empty ? MF_GRAYED : 0), kCmdClearProcesses, L"清空代理进程选择");
+        AppendMenuW(menu, MF_STRING | (running ? MF_CHECKED : (empty ? MF_GRAYED : 0)), kCmdToggleBackend, L"启用代理");
+        AppendMenuW(menu, MF_STRING | (running ? 0 : MF_GRAYED), kCmdRestartBackend, L"重启代理");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(build_process_menu()), L"走代理的进程");
-        AppendMenuW(menu, MF_STRING, kCmdRefresh, L"刷新进程列表");
-        AppendMenuW(menu, MF_STRING, kCmdAddProcess, L"手动添加进程名...");
-        AppendMenuW(menu, MF_STRING | (config_.selected_processes.empty() ? MF_GRAYED : 0), kCmdClearProcesses, L"清空代理进程选择");
-
+        auto proxy = L"代理端点  " + config_.proxy;
+        auto port = L"本地反射端口  " + std::to_wstring(config_.reflection_port);
+        AppendMenuW(menu, MF_STRING, kCmdSetProxy, proxy.c_str());
+        AppendMenuW(menu, MF_STRING, kCmdSetPort, port.c_str());
+        AppendMenuW(menu, MF_STRING | (config_.auto_start_backend ? MF_CHECKED : 0), kCmdToggleAutoStart, L"启动托盘时自动启用代理");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        auto proxy_item = L"代理端点: " + config_.proxy;
-        AppendMenuW(menu, MF_STRING, kCmdSetProxy, proxy_item.c_str());
-        AppendMenuW(menu, MF_STRING | (config_.auto_start_backend ? MF_CHECKED : 0), kCmdToggleAutoStart, L"启动托盘时自动启用 native 后端");
-        auto port_item = L"本地反射端口: " + std::to_wstring(config_.reflection_port);
-        AppendMenuW(menu, MF_STRING, kCmdSetPort, port_item.c_str());
-        AppendMenuW(menu, MF_STRING, kCmdOpenLog, L"打开 native 后端日志");
+        AppendMenuW(menu, MF_STRING, kCmdOpenLog, L"打开后端日志");
         AppendMenuW(menu, MF_STRING, kCmdOpenConfig, L"打开配置目录");
-        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdExit, L"退出");
 
         POINT pt{};
         GetCursorPos(&pt);
         SetForegroundWindow(hwnd_);
-        MenuScrollAccelerator scroll_accelerator;
-        TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
+        auto id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd_, nullptr);
         DestroyMenu(menu);
+        PostMessageW(hwnd_, WM_NULL, 0, 0);
+        if (id) handle_command(id);
+    }
+
+    void error(const std::wstring& message) const {
+        MessageBoxW(hwnd_, message.c_str(), L"PinProxy", MB_ICONERROR);
     }
 
     void handle_command(UINT id) {
-        if (id >= kCmdProcessBase) {
-            auto found = process_commands_.find(id);
-            if (found != process_commands_.end()) {
-                toggle_process(found->second);
-            }
-            return;
-        }
-
+        TrayConfig next = config_;
         switch (id) {
         case kCmdToggleBackend:
-            backend_.running() ? stop_backend() : start_backend();
+            backend_.running() ? backend_.stop() : start_backend();
             break;
         case kCmdRestartBackend:
-            stop_backend();
+            backend_.stop();
             start_backend();
             break;
-        case kCmdRefresh:
-            break;
-        case kCmdAddProcess:
-            add_process();
+        case kCmdSelectProcesses:
+            if (auto names = choose_processes(hwnd_, config_.selected_processes)) {
+                next.selected_processes = std::move(*names);
+                apply(next);
+            }
             break;
         case kCmdClearProcesses:
-            config_.selected_processes.clear();
-            save_tray_config(config_);
-            restart_if_running();
+            next.selected_processes.clear();
+            apply(next);
             break;
         case kCmdSetProxy:
-            set_proxy();
+            if (auto value = prompt(hwnd_, L"SOCKS5 / HTTP 代理端点", config_.proxy)) {
+                ProxyEndpoint endpoint;
+                std::wstring reason;
+                if (!parse_proxy_endpoint(*value, endpoint, reason)) return error(reason);
+                next.proxy = proxy_to_string(endpoint);
+                apply(next);
+            }
             break;
         case kCmdToggleAutoStart:
-            config_.auto_start_backend = !config_.auto_start_backend;
-            save_tray_config(config_);
+            next.auto_start_backend = !config_.auto_start_backend;
+            apply(next);
             break;
         case kCmdSetPort:
-            set_port();
+            if (auto value = prompt(hwnd_, L"本地 TCP 反射端口", std::to_wstring(config_.reflection_port))) {
+                if (!parse_port(*value, next.reflection_port)) return error(L"端口必须是 1 到 65535 的数字。");
+                apply(next);
+            }
             break;
         case kCmdOpenLog:
             open_path(native_backend_log_path());
             break;
-        case kCmdOpenConfig:
-            std::filesystem::create_directories(app_data_dir());
+        case kCmdOpenConfig: {
+            std::error_code ec;
+            std::filesystem::create_directories(app_data_dir(), ec);
             open_path(app_data_dir());
             break;
-        case kCmdRestartAdmin:
-            restart_as_admin();
-            break;
+        }
         case kCmdExit:
             exiting_ = true;
             backend_.stop();
@@ -546,204 +296,66 @@ private:
         }
     }
 
-    void add_process() {
-        auto value = InputDialog::show(hwnd_, L"添加进程名", L"进程 exe 名:", L"Antigravity.exe");
-        if (!value) {
-            return;
+    void apply(const TrayConfig& next) {
+        bool changed = next.selected_processes != config_.selected_processes ||
+            next.proxy != config_.proxy || next.reflection_port != config_.reflection_port;
+        if (!changed && next.auto_start_backend == config_.auto_start_backend) return;
+        if (!save_tray_config(next)) return error(L"保存配置失败，继续使用原配置。请检查配置目录权限。");
+        config_ = next;
+        if (changed && backend_.running()) {
+            backend_.stop();
+            if (!config_.selected_processes.empty()) start_backend();
         }
-        auto name = normalize_process_name(*value);
-        if (!name.empty()) {
-            config_.selected_processes.insert(name);
-            save_tray_config(config_);
-            restart_if_running();
-        }
-    }
-
-    HMENU build_process_menu() {
-        HMENU menu = CreatePopupMenu();
-        auto running = enumerate_running_processes();
-        std::set<std::wstring> running_lower;
-        for (const auto& process : running) {
-            running_lower.insert(to_lower(process.name));
-        }
-
-        bool added_unavailable_selection = false;
-        for (const auto& process_name : config_.selected_processes) {
-            if (!running_lower.contains(to_lower(process_name))) {
-                add_process_item(menu, process_name, true, L"未运行");
-                added_unavailable_selection = true;
-            }
-        }
-
-        if (added_unavailable_selection && !running.empty()) {
-            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-        }
-
-        for (const auto& process : running) {
-            add_process_item(menu, process.name, is_process_selected(process.name),
-                std::to_wstring(process.count) + L" 个实例");
-        }
-
-        if (process_commands_.empty()) {
-            AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, L"未发现运行进程");
-        }
-
-        return menu;
-    }
-
-    void add_process_item(HMENU menu, const std::wstring& process_name, bool selected, const std::wstring& suffix) {
-        UINT id = kCmdProcessBase + static_cast<UINT>(process_commands_.size());
-        process_commands_[id] = process_name;
-        auto label = process_name + L" (" + suffix + L")";
-        AppendMenuW(menu, MF_STRING | (selected ? MF_CHECKED : 0), id, label.c_str());
-    }
-
-    bool is_process_selected(const std::wstring& process_name) const {
-        auto normalized = to_lower(normalize_process_name(process_name));
-        return std::find_if(config_.selected_processes.begin(), config_.selected_processes.end(),
-            [&](const auto& value) { return to_lower(value) == normalized; }) != config_.selected_processes.end();
-    }
-
-    void toggle_process(const std::wstring& process_name) {
-        auto normalized = normalize_process_name(process_name);
-        auto existing = std::find_if(config_.selected_processes.begin(), config_.selected_processes.end(),
-            [&](const auto& value) { return to_lower(value) == to_lower(normalized); });
-        if (existing == config_.selected_processes.end()) {
-            config_.selected_processes.insert(normalized);
-        } else {
-            config_.selected_processes.erase(existing);
-        }
-
-        save_tray_config(config_);
-        restart_if_running();
-    }
-
-    void set_proxy() {
-        auto value = InputDialog::show(hwnd_, L"设置代理端点", L"SOCKS/HTTP 代理:", config_.proxy);
-        if (!value) {
-            return;
-        }
-        ProxyEndpoint endpoint;
-        std::wstring error;
-        if (!parse_proxy_endpoint(*value, endpoint, error)) {
-            MessageBoxW(hwnd_, error.c_str(), L"Antigravity Redirector", MB_ICONERROR);
-            return;
-        }
-        config_.proxy = proxy_to_string(endpoint);
-        save_tray_config(config_);
-        restart_if_running();
-    }
-
-    void set_port() {
-        auto value = InputDialog::show(hwnd_, L"设置本地反射端口", L"本地 TCP 反射端口:", std::to_wstring(config_.reflection_port));
-        if (!value) {
-            return;
-        }
-        auto port = std::wcstoul(value->c_str(), nullptr, 10);
-        if (port == 0 || port > 65535) {
-            MessageBoxW(hwnd_, L"端口必须是 1-65535 的数字。", L"Antigravity Redirector", MB_ICONERROR);
-            return;
-        }
-        config_.reflection_port = static_cast<uint16_t>(port);
-        save_tray_config(config_);
-        restart_if_running();
-    }
-
-    void restart_if_running() {
-        if (backend_.running()) {
-            stop_backend();
-            start_backend();
-        }
-    }
-
-    std::filesystem::path resolve_backend_path() const {
-        if (!config_.backend_path.empty() && std::filesystem::exists(config_.backend_path)) {
-            return config_.backend_path;
-        }
-        auto path = module_directory() / L"antigravity-redirector-windivert-native.exe";
-        return std::filesystem::exists(path) ? path : std::filesystem::path{};
-    }
-
-    std::filesystem::path resolve_windivert_dir() const {
-        if (!config_.windivert_dir.empty() &&
-            std::filesystem::exists(std::filesystem::path(config_.windivert_dir) / L"WinDivert.dll") &&
-            std::filesystem::exists(std::filesystem::path(config_.windivert_dir) / L"WinDivert64.sys")) {
-            return config_.windivert_dir;
-        }
-        auto dir = module_directory();
-        return std::filesystem::exists(dir / L"WinDivert.dll") && std::filesystem::exists(dir / L"WinDivert64.sys")
-            ? dir
-            : std::filesystem::path{};
     }
 
     void start_backend() {
-        if (config_.selected_processes.empty()) {
-            MessageBoxW(hwnd_, L"至少勾选一个需要走代理的进程。", L"Antigravity Redirector", MB_ICONERROR);
-            return;
-        }
-        if (!is_administrator()) {
-            MessageBoxW(hwnd_, L"native WinDivert 后端需要管理员权限。", L"Antigravity Redirector", MB_ICONERROR);
-            return;
+        if (config_.selected_processes.empty() || backend_.running()) return;
+        if (!is_administrator()) return error(L"请以管理员身份启动 PinProxy。");
+
+        ProxyEndpoint endpoint;
+        std::wstring reason;
+        if (!parse_proxy_endpoint(config_.proxy, endpoint, reason)) return error(reason);
+        auto dir = module_directory();
+        auto backend_path = dir / L"PinProxy.WinDivert.exe";
+        for (auto name : {L"PinProxy.WinDivert.exe", L"WinDivert.dll", L"WinDivert64.sys"}) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(dir / name, ec)) {
+                return error(std::wstring(L"程序目录缺少 ") + name + L"，请解压完整的 PinProxy 软件包。");
+            }
         }
 
-        auto backend_path = resolve_backend_path();
-        if (backend_path.empty()) {
-            MessageBoxW(hwnd_, L"未找到 antigravity-redirector-windivert-native.exe。", L"Antigravity Redirector", MB_ICONERROR);
-            return;
-        }
-        auto windivert_dir = resolve_windivert_dir();
-        if (windivert_dir.empty()) {
-            MessageBoxW(hwnd_, L"未找到 WinDivert.dll 和 WinDivert64.sys。", L"Antigravity Redirector", MB_ICONERROR);
-            return;
-        }
-
-        std::filesystem::create_directories(app_data_dir());
-        backend_.close_handles();
-        if (!backend_.create_stop_event()) {
-            MessageBoxW(hwnd_, (L"创建 native 后端停止事件失败: " + format_win32_error(GetLastError())).c_str(),
-                L"Antigravity Redirector", MB_ICONERROR);
+        if (!backend_.prepare()) {
+            auto code = GetLastError();
             backend_.close_handles();
-            return;
+            return error(L"初始化代理后端失败，" + format_win32_error(code));
         }
-        auto command_line =
+        auto command =
             L"\"" + backend_path.wstring() + L"\"" +
-            L" --proxy \"" + config_.proxy + L"\"" +
-            L" --processes \"" + join_process_names(config_.selected_processes) + L"\"" +
+            L" --proxy \"" + proxy_to_string(endpoint) + L"\"" +
+            L" --processes=\"" + join_process_names(config_.selected_processes) + L"\"" +
             L" --proxy-port " + std::to_wstring(config_.reflection_port) +
             L" --log \"" + native_backend_log_path().wstring() + L"\"" +
-            L" --windivert-dir \"" + windivert_dir.wstring() + L"\"" +
+            L" --windivert-dir \"" + (dir / L".").wstring() + L"\"" +
             L" --stop-event \"" + backend_.stop_event_name + L"\"";
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
-        std::wstring mutable_command = command_line;
-        if (!CreateProcessW(backend_path.c_str(), mutable_command.data(), nullptr, nullptr, FALSE,
-                CREATE_NO_WINDOW, nullptr, backend_path.parent_path().c_str(), &si, &backend_.pi)) {
-            MessageBoxW(hwnd_, (L"启动 native 后端失败: " + format_win32_error(GetLastError())).c_str(), L"Antigravity Redirector", MB_ICONERROR);
+        auto& pi = backend_.pi;
+        // Bind the suspended child before it can start intercepting traffic.
+        if (!CreateProcessW(backend_path.c_str(), command.data(), nullptr, nullptr, FALSE,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, dir.c_str(), &si, &pi) ||
+            !AssignProcessToJobObject(backend_.job, pi.hProcess) || ResumeThread(pi.hThread) == DWORD(-1)) {
+            auto code = GetLastError();
+            if (pi.hProcess) TerminateProcess(pi.hProcess, 1);
             backend_.close_handles();
+            error(L"启动代理失败，" + format_win32_error(code));
         }
     }
 
-    void stop_backend() {
-        backend_.stop();
-    }
-
-    void restart_as_admin() {
-        wchar_t exe[MAX_PATH]{};
-        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-        SHELLEXECUTEINFOW info{};
-        info.cbSize = sizeof(info);
-        info.lpVerb = L"runas";
-        info.lpFile = exe;
-        info.nShow = SW_SHOWNORMAL;
-        if (ShellExecuteExW(&info)) {
-            exiting_ = true;
-            DestroyWindow(hwnd_);
+    void open_path(const std::filesystem::path& path) {
+        if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd_, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
+            error(L"无法打开，请检查文件或目录是否存在。\n" + path.wstring());
         }
-    }
-
-    static void open_path(const std::filesystem::path& path) {
-        ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     }
 
     HINSTANCE instance_ = nullptr;
@@ -752,7 +364,6 @@ private:
     NOTIFYICONDATAW nid_{};
     TrayConfig config_;
     BackendProcess backend_;
-    std::map<UINT, std::wstring> process_commands_;
     UINT taskbar_created_message_ = 0;
     bool exiting_ = false;
 };
@@ -760,7 +371,16 @@ private:
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
-    InitCommonControls();
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\PinProxyTray");
+    if (!mutex) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        return 0;
+    }
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&controls);
     TrayApp app;
-    return app.run(instance);
+    int result = app.run(instance);
+    CloseHandle(mutex);
+    return result;
 }

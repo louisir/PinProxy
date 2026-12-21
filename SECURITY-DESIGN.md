@@ -1,77 +1,28 @@
-# Security Design
+# PinProxy 的代理范围与权限
 
-## Current Status
+## 选中哪些连接
 
-The only supported backend is `antigravity-redirector-windivert.exe`, a self-owned user-mode WinDivert backend.
+PinProxy 在 WinDivert 网络层处理非回环的出站 IPv4 TCP 包。遇到新建连接的 SYN 时，后端根据源地址、源端口、目标地址和目标端口查询 Windows TCP 连接表，取得所属进程的可执行文件名，并与用户保存的名单做不区分大小写的完整匹配。
 
-The backend owns:
+首次启动没有任何选中项，自动启用默认关闭。没有选中进程时不启动后端。文件名规则对同名进程的全部实例生效，不区分安装目录、用户或签名，也不自动包括其他名称的子进程。
 
-- process-name allowlist handling,
-- TCP IPv4 flow tracking,
-- packet reflection/NAT logic,
-- SOCKS5 upstream handshake,
-- HTTP CONNECT upstream handshake,
-- flow decision logging.
+以下情况保持直连。
 
-It still depends on the official WinDivert driver and `WinDivert.dll` for packet capture/injection. That dependency is narrower than using a third-party process proxy product, but it is still a privileged driver dependency and should be treated explicitly.
+- 进程未选中，或 Windows 未返回可识别的所属进程。
+- 流量来自后端自身、`PinProxy.exe`、`PinProxy.WinDivert.exe`、`v2rayN.exe`、`wv2ray.exe`、`v2ray.exe`、`xray.exe` 或 `sing-box.exe`。
+- 目标属于 `0.0.0.0/8`、`10.0.0.0/8`、`127.0.0.0/8`、`169.254.0.0/16`、`172.16.0.0/12`、`192.168.0.0/16` 或 `224.0.0.0/3`。
+- 目标与显式配置的 IPv4 上游地址和端口相同。上游使用域名时，后端自身的连接仍按进程排除。
 
-## Non-Negotiable Requirements
+UDP、IPv6、QUIC 和 DNS 查询不会由 PinProxy 接管。程序不提供阻断直连的保证。已重定向的连接若上游握手失败，后端关闭该连接。
 
-- No DLL injection.
-- No child-process code injection.
-- No TUN adapter.
-- No Antigravity binary or install-directory modification.
-- No global proxying of unrelated processes.
-- Process selection must be explicit and visible in the tray UI.
-- Network interception and proxying logic should be owned by this repository or by a clearly isolated, minimal driver dependency.
+## 转发与退出
 
-## Implemented Backend
+选中连接的数据包被改写后交给本地 TCP 反射监听器。监听器独占本机 IPv4 反射端口，以本地地址、对端地址及端口检查已有映射，只接受可认领一次的映射，拒绝无映射的连接。遇到端口冲突时，后端为反射连接分配不同的对端端口，回包还原为原始四元组。新 SYN 会重新检查归属，旧映射延迟回收，避免迟到的回包被错误送入新连接。
 
-### Self-Owned WinDivert Backend
+后端通过无需认证的 SOCKS5 或 HTTP CONNECT 向上游请求连接原始目标 IPv4 地址和端口，随后双向转发字节流。托盘退出或重载规则时，先通知后端关闭转发任务，再停止捕获。Windows 作业对象负责在托盘异常退出时终止其后端。
 
-This is the implemented pragmatic backend.
+## 权限与本地文件
 
-Properties:
+托盘使用管理员权限启动，后端继承权限。后端和 WinDivert 运行库从程序目录加载。应解压到可信目录，并保护该目录免遭非授权替换。命令行可显式指定 WinDivert 目录，请仅使用可信运行库。PinProxy 不修改应用程序文件、系统代理、路由表或网络适配器，不使用 DLL 注入。
 
-- Uses WinDivert only as the packet capture/injection driver.
-- Keeps process selection, flow tracking, DNS policy, and TCP-to-SOCKS/HTTP forwarding code in this repository.
-- Requires Administrator privileges.
-- Avoids DLL injection and TUN.
-- Still carries driver trust for WinDivert itself.
-
-Implemented scope:
-
-- TCP IPv4.
-- Explicit process-name allowlist from tray config.
-- DIRECT exclusions for v2rayN, v2ray, xray, sing-box, this tray, and the backend process.
-- SOCKS5 and HTTP CONNECT upstream support.
-- Structured log file for every selected flow decision.
-
-Deferred scope:
-
-- UDP.
-- IPv6.
-- DNS interception.
-- QUIC/HTTP3 handling.
-
-## Not Included
-
-### Third-Party Process Proxy Backend
-
-Rejected because it would introduce additional supply-chain, binary provenance, update, and implementation trust risk.
-
-### Environment-Only Launcher
-
-Rejected and removed because Antigravity language server processes can ignore environment proxy variables or inherit stale process state.
-
-### DLL Hook / Injection
-
-Rejected because it is fragile and likely to trigger security software.
-
-### TUN
-
-Rejected because it is broader and heavier than the requested process-scoped design.
-
-### Self-Owned WFP ALE_REDIRECT Driver
-
-This remains the cleanest long-term Windows-native architecture, but it requires driver development, signing, installation, upgrade, and crash-safe maintenance. It is not implemented in this repository.
+配置与日志保存在当前用户的 `%APPDATA%\PinProxy`。日志可能包含进程名、PID、连接地址、端口、流量统计和上游错误。对外分享日志前请检查并隐去敏感信息。

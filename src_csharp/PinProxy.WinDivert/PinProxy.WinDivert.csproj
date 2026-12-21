@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\PinProxy.Core\PinProxy.Core.csproj" />
+    <InternalsVisibleTo Include="PinProxy.Tests" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>PinProxy.WinDivert</AssemblyName>
+    <RootNamespace>PinProxy.WinDivert</RootNamespace>
+    <Product>PinProxy</Product>
+    <ApplicationIcon>../../assets/PinProxy.ico</ApplicationIcon>
+  </PropertyGroup>
+</Project>

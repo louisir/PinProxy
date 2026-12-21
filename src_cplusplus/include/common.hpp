@@ -26,7 +26,7 @@
 #include <vector>
 #include <shlobj.h>
 
-namespace agr {
+namespace pinproxy {
 
 struct ProxyEndpoint {
     std::wstring scheme = L"socks5";
@@ -36,10 +36,8 @@ struct ProxyEndpoint {
 
 struct TrayConfig {
     std::wstring proxy = L"socks5://127.0.0.1:10808";
-    bool auto_start_backend = true;
+    bool auto_start_backend = false;
     uint16_t reflection_port = 34010;
-    std::wstring backend_path;
-    std::wstring windivert_dir;
     std::set<std::wstring> selected_processes;
 };
 
@@ -58,17 +56,19 @@ std::wstring trim(std::wstring value);
 std::wstring normalize_process_name(std::wstring value);
 std::vector<std::wstring> split_process_names(const std::wstring& value);
 std::wstring join_process_names(const std::set<std::wstring>& names);
-std::set<std::wstring> default_antigravity_processes();
 std::set<std::wstring> direct_processes();
+bool is_direct_process(const std::wstring& name);
+bool parse_process_selection(const std::wstring& value, std::set<std::wstring>& names, std::wstring& error);
 std::vector<RunningProcess> enumerate_running_processes();
 
 std::filesystem::path app_data_dir();
 std::filesystem::path native_config_path();
 std::filesystem::path native_backend_log_path();
 
-TrayConfig load_tray_config();
-void save_tray_config(const TrayConfig& config);
+TrayConfig load_tray_config(const std::filesystem::path& path = native_config_path());
+bool save_tray_config(const TrayConfig& config, const std::filesystem::path& path = native_config_path());
 
+bool parse_port(const std::wstring& value, uint16_t& port);
 bool parse_proxy_endpoint(const std::wstring& text, ProxyEndpoint& endpoint, std::wstring& error);
 std::wstring proxy_to_string(const ProxyEndpoint& endpoint);
 
@@ -109,4 +109,4 @@ public:
     WinsockRuntime& operator=(const WinsockRuntime&) = delete;
 };
 
-} // namespace agr
+} // namespace pinproxy
