@@ -219,7 +219,7 @@ public:
 
         sockaddr_in address{};
         address.sin_family = AF_INET;
-        address.sin_addr.s_addr = htonl(INADDR_ANY);
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = htons(settings_.reflection_port);
         const BOOL exclusive = TRUE;
         if (setsockopt(listener_, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
@@ -253,7 +253,7 @@ public:
 
 private:
     void run() {
-        log_.info(L"local reflection listener started on 0.0.0.0:" + std::to_wstring(settings_.reflection_port));
+        log_.info(L"local reflection listener started on 127.0.0.1:" + std::to_wstring(settings_.reflection_port));
         while (!stop_.stop_requested()) {
             sockaddr_in peer{};
             int peer_len = sizeof(peer);
@@ -369,12 +369,12 @@ public:
             return 20;
         }
 
-        const char* filter = capture_filter(settings_.test_net);
+        const auto filter = capture_filter(settings_);
         DWORD open_error = 0;
         HANDLE handle = INVALID_HANDLE_VALUE;
         for (int attempt = 1; attempt <= 8; ++attempt) {
             if (stop_event_ && WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0) return 0;
-            handle = api_.open(filter, kLayerNetwork, 123, 0);
+            handle = api_.open(filter.c_str(), kLayerNetwork, 123, 0);
             if (handle != INVALID_HANDLE_VALUE) {
                 break;
             }
@@ -458,6 +458,7 @@ public:
                 continue;
             }
 
+            parsed->network = {address.if_idx, address.sub_if_idx};
             auto original_tuple = parsed->tuple();
             auto route = address.outbound() && !address.ipv6()
                 ? flow_map_.route(*parsed, settings_, [this, &stopping](const FlowTuple& tuple) {
@@ -479,7 +480,14 @@ public:
                 continue;
             }
             if (route == Route::reflected) {
-                address.set_outbound(false);
+                // The listener lives on loopback. Deliver replies to the original
+                // socket as inbound packets on its own network interface.
+                const bool to_listener = parsed->destination_address() == INADDR_LOOPBACK;
+                address.set_outbound(to_listener);
+                if (!to_listener) {
+                    address.if_idx = parsed->network.index;
+                    address.sub_if_idx = parsed->network.sub_index;
+                }
                 if (!api_.calc_checksums(packet.data(), parsed->length, &address, 0)) {
                     log_.warn(L"checksum calculation failed for " + tuple_text(original_tuple) +
                         L": " + format_win32_error(GetLastError()));
@@ -672,7 +680,7 @@ int wmain(int argc, wchar_t** argv) try {
             return 10;
         }
         fwprintf(stdout, L"PinProxy native WinDivert backend plan\n");
-        fwprintf(stdout, L"Filter: %ls\n", widen_utf8(capture_filter(settings.test_net)).c_str());
+        fwprintf(stdout, L"Filter: %ls\n", widen_utf8(capture_filter(settings)).c_str());
         fwprintf(stdout, L"Proxy: %ls\n", proxy_to_string(settings.proxy).c_str());
         fwprintf(stdout, L"Local reflection port: %u\n", settings.reflection_port);
         fwprintf(stdout, L"Processes: %ls\n", join_process_names(process_list).c_str());

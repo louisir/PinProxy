@@ -42,11 +42,15 @@ struct Packet {
 };
 
 void packet_validation() {
-    check(std::string_view(capture_filter(false)) == "outbound and ip and tcp and !loopback",
-        "normal filter is unchanged");
-    check(std::string_view(capture_filter(true)) ==
-        "outbound and ip and tcp and !loopback and ip.DstAddr == 203.0.113.7",
-        "isolated test filter matches one destination only");
+    Settings settings;
+    check(capture_filter(settings).starts_with("outbound and ip and tcp and (!loopback or (loopback and "),
+        "normal filter includes non-loopback flows and listener replies");
+    settings.test_net = true;
+    settings.reflection_port = 32123;
+    check(capture_filter(settings) ==
+        "outbound and ip and tcp and ((!loopback and ip.DstAddr == 203.0.113.7) or "
+        "(loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr == 127.0.0.2 and tcp.SrcPort == 32123))",
+        "test filter restricted to one destination and local listener replies");
     Packet p(first);
     check(p.parse() && p.parse()->tuple() == first, "IPv4 TCP parse");
     p.bytes[32] = 0x40;
@@ -91,9 +95,16 @@ void process_routing() {
     check(route(direct, ProcessOwner{4, a.name}) == Route::direct, "system PID always excluded");
 
     Packet one(first);
+    one.packet.network = {42, 7};
     check(route(one, a) == Route::reflected && one.packet.destination_port() == settings.reflection_port,
         "first selected process reflected");
     const auto one_reply = one.reverse();
+    check(one_reply.source_address == INADDR_LOOPBACK && one_reply.destination_address == INADDR_LOOPBACK + 1,
+        "reflection stays on loopback");
+    Packet answer(one_reply, 0x12);
+    check(route(answer) == Route::reflected && answer.reverse() == first &&
+        answer.packet.network.index == 42 && answer.packet.network.sub_index == 7,
+        "reply uses the original interface");
     Packet retransmit(first);
     check(route(retransmit, a) == Route::reflected && retransmit.reverse() == one_reply, "SYN retransmit");
     FlowTuple second = first;

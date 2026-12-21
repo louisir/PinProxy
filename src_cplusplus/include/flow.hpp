@@ -24,10 +24,16 @@ struct FlowTupleHash {
     }
 };
 
+struct PacketInterface {
+    uint32_t index = 0;
+    uint32_t sub_index = 0;
+};
+
 struct Ipv4TcpPacket {
     uint8_t* data = nullptr;
     uint32_t length = 0;
     uint32_t tcp_offset = 0;
+    PacketInterface network{};
 
     static std::optional<Ipv4TcpPacket> parse(uint8_t* data, uint32_t packet_length) {
         if (packet_length < 40) {
@@ -84,10 +90,13 @@ struct Settings {
     bool dry_run = false;
 };
 
-inline const char* capture_filter(bool test_net) {
-    // Both the original connection and the listener reply have the same outbound destination IP.
-    return test_net ? "outbound and ip and tcp and !loopback and ip.DstAddr == 203.0.113.7"
-                    : "outbound and ip and tcp and !loopback";
+inline std::string capture_filter(const Settings& settings) {
+    // WinDivert sees both sides of a local exchange as outbound. Capture
+    // only our listener's replies, leaving other loopback traffic alone.
+    std::string remote = settings.test_net ? "(!loopback and ip.DstAddr == 203.0.113.7)" : "!loopback";
+    return "outbound and ip and tcp and (" + remote +
+        " or (loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr == 127.0.0.2 and tcp.SrcPort == " +
+        std::to_string(settings.reflection_port) + "))";
 }
 
 inline bool should_bypass_destination(const Settings& settings, uint32_t address, uint16_t port) {
@@ -118,6 +127,7 @@ struct FlowMapping {
     FlowTuple reply;
     ProcessOwner owner;
     uint32_t initial_sequence;
+    PacketInterface network{};
     std::stop_source lifetime{};
 };
 
@@ -179,7 +189,7 @@ public:
         if (!tuple.source_port || !tuple.destination_port) {
             return Route::direct;
         }
-        if (tuple.source_port == settings.reflection_port) {
+        if (tuple.source_address == INADDR_LOOPBACK && tuple.source_port == settings.reflection_port) {
             std::lock_guard lock(mutex_);
             auto it = by_reply_.find(tuple);
             if (it == by_reply_.end()) {
@@ -193,6 +203,7 @@ public:
             auto& entry = by_original_.at(it->second);
             entry.last_activity = Clock::now();
             const auto& original = entry.mapping->original;
+            packet.network = entry.mapping->network;
             packet.source_address(original.destination_address);
             packet.source_port(original.destination_port);
             packet.destination_address(original.source_address);
@@ -233,8 +244,8 @@ public:
             if (it == by_original_.end()) {
                 // Two connections can share the same source port and remote IP when their
                 // destination ports differ. Reserve a distinct reflected port for each.
-                FlowTuple reply{tuple.source_address, settings.reflection_port,
-                    tuple.destination_address, tuple.source_port};
+                FlowTuple reply{INADDR_LOOPBACK, settings.reflection_port,
+                    INADDR_LOOPBACK + 1, tuple.source_port};
                 while (retired_.contains(reply) || by_reply_.contains(reply)) {
                     if (++reply.destination_port == 0) {
                         reply.destination_port = 1;
@@ -243,7 +254,7 @@ public:
                         return Route::drop;
                     }
                 }
-                auto mapping = std::make_shared<FlowMapping>(tuple, reply, *owner, packet.sequence());
+                auto mapping = std::make_shared<FlowMapping>(tuple, reply, *owner, packet.sequence(), packet.network);
                 it = by_original_.emplace(tuple, Entry{mapping, Clock::now()}).first;
                 by_reply_.emplace(reply, tuple);
             }
