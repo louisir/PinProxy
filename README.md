@@ -49,3 +49,9 @@ PinProxy 是 Windows x64 托盘程序，可以指定多个应用，将它们**�
 ```powershell
 .\PinProxy.WinDivert.exe --proxy socks5://127.0.0.1:10808 --processes "Editor.exe;Build Tool.exe" --windivert-dir . --dry-run
 ```
+
+## 开源许可
+
+PinProxy 自有代码、图标和文档采用 [MIT 许可证](LICENSE)，包括原生 C++ 和 C# 两套实现。分发副本或实质性部分时，请保留版权和许可声明。
+
+便携包中的 WinDivert 运行库按 LGPLv3 分发，详见[上游来源和对应源码](tools/windivert/README.md)及[第三方许可](tools/windivert/LICENSE.txt)。其他第三方组件按各自的许可使用。

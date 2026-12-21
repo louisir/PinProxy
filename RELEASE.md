@@ -32,7 +32,7 @@ Get-Content .\PinProxy-v1.0.0-win-x64.zip.sha256
 
 仓库的 **Verify PinProxy on Windows** 是手动触发的验证工作流。它在临时 Windows 环境从源码构建，解压检查包内文件、图标、UAC 资源、命令行和提交。工作流先用模拟数据包检查生产和测试过滤规则，再使用受限测试模式运行 WinDivert。实际驱动只捕获发往 203.0.113.7 的测试连接和本机反射监听器的对应回复。另一个低优先级过滤器接收直连对照流量，使测试包留在虚拟机内。测试上游只监听回环地址。工作流不会发布版本。
 
-两个版本都应包含下列文件，C# 包还需要完整的 .NET 和 WindowsDesktop 运行库。
+从加入 MIT 许可的提交起，两个版本都应包含下列文件，C# 包还需要完整的 .NET 和 WindowsDesktop 运行库。此前发布的 v1.0.0 原包未附 PinProxy 的 LICENSE，分发时请一并保留[许可声明](LICENSE)。
 
 ```text
 PinProxy.exe
@@ -40,6 +40,7 @@ PinProxy.WinDivert.exe
 WinDivert.dll
 WinDivert64.sys
 WinDivert-runtime-manifest.txt
+LICENSE
 README.md
 RELEASE.md
 SECURITY-DESIGN.md

@@ -127,6 +127,7 @@ function New-PortablePackage {
     Get-ChildItem -LiteralPath $OutputDirectory -Filter *.pdb -File -ErrorAction SilentlyContinue |
         Remove-Item -Force
 
+    Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination $OutputDirectory
     Copy-IfExists -Source (Join-Path $repoRoot "README.md") -Destination $OutputDirectory
     Copy-IfExists -Source (Join-Path $repoRoot "RELEASE.md") -Destination $OutputDirectory
     Copy-IfExists -Source (Join-Path $repoRoot "tools/windivert/LICENSE.txt") -Destination (Join-Path $OutputDirectory "WINDIVERT-LICENSE.txt")

@@ -143,6 +143,7 @@ if (-not $NoPortable) {
         Copy-Item -LiteralPath (Join-Path $windivertToolDir "WinDivert-runtime-manifest.txt") -Destination $PublishDir -Force
     }
 
+    Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination $PublishDir
     Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination $PublishDir -Force
     Copy-Item -LiteralPath (Join-Path $repoRoot "RELEASE.md") -Destination $PublishDir
     Copy-Item -LiteralPath (Join-Path $repoRoot "tools/windivert/LICENSE.txt") -Destination (Join-Path $PublishDir "WINDIVERT-LICENSE.txt")

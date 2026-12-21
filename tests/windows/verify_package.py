@@ -98,12 +98,15 @@ def verify(archive, destination, commit):
     name = archive.name
     sha = hashlib.sha256(archive.read_bytes()).hexdigest()
     check(Path(str(archive) + ".sha256").read_text().strip() == f"{sha}  {name}", "ZIP digest mismatch")
-    contents = {"PinProxy.exe", "PinProxy.WinDivert.exe", "README.md", "RELEASE.md", "SECURITY-DESIGN.md",
+    contents = {"PinProxy.exe", "PinProxy.WinDivert.exe", "LICENSE", "README.md", "RELEASE.md", "SECURITY-DESIGN.md",
                 "WINDIVERT-RUNTIME.txt", "WINDIVERT-LICENSE.txt", "PORTABLE-MANIFEST.txt",
                 "WinDivert.dll", "WinDivert64.sys", "WinDivert-runtime-manifest.txt"}
     destination.mkdir(parents=True, exist_ok=False)
     with ZipFile(archive) as package:
         check(sorted(package.namelist()) == sorted(contents), "unexpected ZIP contents")
+        check(package.read("LICENSE") == Path("LICENSE").read_bytes(), "PinProxy license mismatch")
+        check(package.read("WINDIVERT-LICENSE.txt") == Path("tools/windivert/LICENSE.txt").read_bytes(),
+              "WinDivert license mismatch")
         package.extractall(destination)
     manifest = (destination / "PORTABLE-MANIFEST.txt").read_text(encoding="utf-8-sig").splitlines()
     if commit:
