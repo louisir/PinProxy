@@ -9,6 +9,7 @@ std::optional<ProcessOwner> find_owner(const FlowTuple& tuple, Log& log);
 
 struct ProxyHandshake {
     SOCKET socket;
+    std::stop_token stop{};
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
 
     bool write(const uint8_t* data, int length);

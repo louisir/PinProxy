@@ -104,6 +104,7 @@ std::optional<ProcessOwner> find_owner(const FlowTuple& tuple, Log& log) {
 
 bool ProxyHandshake::write(const uint8_t* data, int length) {
     for (int offset = 0; offset < length;) {
+        if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
         int sent = send(socket, reinterpret_cast<const char*>(data + offset), length - offset, 0);
         if (sent <= 0) return false;
         offset += sent;
@@ -116,12 +117,16 @@ bool ProxyHandshake::read(uint8_t* data, int length) {
         // A trickling proxy must not restart the timeout with every byte.
         using namespace std::chrono;
         auto us = duration_cast<microseconds>(deadline - steady_clock::now()).count();
-        if (us <= 0) return false;
-        timeval remaining{static_cast<long>(us / 1000000), static_cast<long>(us % 1000000)};
+        if (us <= 0 || stop.stop_requested()) return false;
+        // On Windows shutdown(SD_BOTH) need not wake a pending select. Poll
+        // cancellation without extending the absolute handshake deadline.
+        timeval remaining{0, static_cast<long>(std::min<int64_t>(us, 100000))};
         fd_set reads;
         FD_ZERO(&reads);
         FD_SET(socket, &reads);
-        if (select(0, &reads, nullptr, nullptr, &remaining) <= 0) return false;
+        const auto ready = select(0, &reads, nullptr, nullptr, &remaining);
+        if (ready == SOCKET_ERROR || stop.stop_requested()) return false;
+        if (ready == 0) continue;
         int count = recv(socket, reinterpret_cast<char*>(data + offset), length - offset, 0);
         if (count <= 0) return false;
         offset += count;

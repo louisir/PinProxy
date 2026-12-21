@@ -182,6 +182,15 @@ void test_handshake(bool socks) {
     connection.deadline = start + std::chrono::milliseconds(30);
     check(!connection.read(&byte, 1) && std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
         "read deadline on stalled proxy");
+    std::stop_source stop;
+    ProxyHandshake blocked{client.fd, stop.get_token()};
+    auto pending = std::async(std::launch::async, [&] { return blocked.read(&byte, 1); });
+    check(pending.wait_for(std::chrono::milliseconds(30)) == std::future_status::timeout,
+        "proxy handshake should be pending");
+    stop.request_stop();
+    check(pending.wait_for(std::chrono::seconds(1)) == std::future_status::ready && !pending.get(),
+        "stop interrupts a stalled handshake before its deadline");
+    check(!blocked.write(&byte, 1), "stopped handshake must not write another byte");
     std::cout << (socks ? "SOCKS5" : "HTTP CONNECT") << " handshake, payload and timeout passed.\n";
 }
 } // namespace

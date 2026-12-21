@@ -330,7 +330,7 @@ private:
         log_.info(L"upstream proxy TCP connected " + proxy_to_string(settings_.proxy) +
             L" for flow " + tuple_text(mapping.original));
 
-        ProxyHandshake handshake{upstream};
+        ProxyHandshake handshake{upstream, stop};
         bool connected = settings_.proxy.scheme == L"socks5"
             ? connect_socks5(handshake, mapping, log_)
             : connect_http(handshake, mapping, log_);
