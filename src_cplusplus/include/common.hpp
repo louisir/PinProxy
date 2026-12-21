@@ -65,11 +65,13 @@ std::filesystem::path app_data_dir();
 std::filesystem::path native_config_path();
 std::filesystem::path native_backend_log_path();
 
-TrayConfig load_tray_config(const std::filesystem::path& path = native_config_path());
-bool save_tray_config(const TrayConfig& config, const std::filesystem::path& path = native_config_path());
+TrayConfig load_tray_config(const std::filesystem::path& path = native_config_path(), std::wstring* warning = nullptr);
+bool save_tray_config(const TrayConfig& config, const std::filesystem::path& path = native_config_path(),
+    bool backup_original = false);
 
 bool parse_port(const std::wstring& value, uint16_t& port);
 bool parse_proxy_endpoint(const std::wstring& text, ProxyEndpoint& endpoint, std::wstring& error);
+bool conflicts_with_listener(const ProxyEndpoint& endpoint, uint16_t port);
 std::wstring proxy_to_string(const ProxyEndpoint& endpoint);
 
 bool is_administrator();

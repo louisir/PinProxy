@@ -157,6 +157,11 @@ struct ProcessDialog {
             add_manual();
             break;
         case IDOK:
+            // Enter in the manual field adds to the draft, without applying all changes.
+            if (GetFocus() == GetDlgItem(dialog, IDC_MANUAL)) {
+                add_manual();
+                break;
+            }
             if (!trim(field(dialog, IDC_MANUAL)).empty() && !add_manual()) break;
             EndDialog(dialog, IDOK);
             break;
@@ -174,8 +179,10 @@ struct ProcessDialog {
 
 std::optional<std::wstring> prompt(HWND owner, const wchar_t* label, const std::wstring& initial) {
     Input input{label, initial};
-    if (DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_INPUT), owner,
-            Input::proc, reinterpret_cast<LPARAM>(&input)) == IDOK) return input.value;
+    auto result = DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_INPUT), owner,
+        Input::proc, reinterpret_cast<LPARAM>(&input));
+    if (result == IDOK) return input.value;
+    if (result == -1) MessageBoxW(owner, L"无法打开设置窗口。", L"PinProxy", MB_ICONERROR);
     return std::nullopt;
 }
 

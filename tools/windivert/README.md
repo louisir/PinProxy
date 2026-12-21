@@ -1,14 +1,11 @@
-# WinDivert Runtime Files
+# WinDivert in PinProxy
 
-The self-owned backend requires the official WinDivert runtime files at runtime:
+PinProxy dynamically loads the unmodified x64 files WinDivert.dll and WinDivert64.sys from the portable directory. Both files are required. The driver is loaded when the backend opens a capture handle.
 
-```text
-WinDivert.dll
-WinDivert64.sys
-```
+WinDivert is developed by Basil (@basil00). The release uses WinDivert 2.2.2, variant A, under LGPLv3. See WINDIVERT-LICENSE.txt in the portable distribution or LICENSE.txt in this directory for the upstream license text.
 
-Put both files next to `PinProxy.WinDivert.exe` in the publish directory.
+- Upstream project [WinDivert](https://github.com/basil00/WinDivert)
+- [Official binary archive](https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip)
+- [Corresponding source and build scripts](https://github.com/basil00/WinDivert/tree/1789526ecfb9ff5397c94f9f54c1a3dc2fb60440)
 
-This repository intentionally does not vendor third-party binaries. Download WinDivert only from the official project/release source, verify the archive hash according to your local security policy, then copy the two files manually.
-
-The backend does not use a third-party process proxy application. WinDivert is used only as the packet capture/injection driver and native API layer.
+The fetch script checks the archive SHA-256 before extraction. The native release build checks the two file digests in runtime.psd1 and the driver's Windows signature. The binary files are packaged with the application and excluded from Git.

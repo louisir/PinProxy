@@ -181,6 +181,7 @@ internal static class UpstreamProxyConnector
             0x04 => 16,
             _ => throw new InvalidOperationException("SOCKS5 proxy returned invalid address type.")
         };
+        if (addressLength == 0) throw new InvalidOperationException("SOCKS5 proxy returned an empty domain name.");
 
         await ReadExactAsync(stream, addressLength + 2, cancellationToken).ConfigureAwait(false);
     }

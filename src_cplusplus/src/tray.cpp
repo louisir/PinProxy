@@ -14,9 +14,10 @@ using namespace pinproxy;
 constexpr UINT kTrayMessage = WM_APP + 1;
 constexpr UINT kTimerBackend = 1;
 
-constexpr UINT kCmdToggleBackend = 100;
+constexpr UINT kCmdStartBackend = 100;
 constexpr UINT kCmdRestartBackend = 101;
 constexpr UINT kCmdSelectProcesses = 102;
+constexpr UINT kCmdStopBackend = 103;
 constexpr UINT kCmdClearProcesses = 104;
 constexpr UINT kCmdSetProxy = 105;
 constexpr UINT kCmdToggleAutoStart = 106;
@@ -29,14 +30,17 @@ struct BackendProcess {
     PROCESS_INFORMATION pi{};
     HANDLE job = nullptr;
     HANDLE stop_event = nullptr;
+    HANDLE ready_event = nullptr;
+    ULONGLONG started = 0;
     std::wstring stop_event_name;
+    std::wstring ready_event_name;
 
     bool running() const {
-        if (!pi.hProcess) {
-            return false;
-        }
-        DWORD exit_code = 0;
-        return GetExitCodeProcess(pi.hProcess, &exit_code) && exit_code == STILL_ACTIVE;
+        return pi.hProcess && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT;
+    }
+
+    bool ready() const {
+        return ready_event && WaitForSingleObject(ready_event, 0) == WAIT_OBJECT_0;
     }
 
     void close_handles() {
@@ -54,11 +58,16 @@ struct BackendProcess {
             CloseHandle(stop_event);
             stop_event = nullptr;
         }
+        if (ready_event) {
+            CloseHandle(ready_event);
+            ready_event = nullptr;
+        }
         if (job) {
             CloseHandle(job);
             job = nullptr;
         }
         stop_event_name.clear();
+        ready_event_name.clear();
     }
 
     bool prepare() {
@@ -69,10 +78,14 @@ struct BackendProcess {
         if (!job || !SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits))) {
             return false;
         }
-        stop_event_name = L"Local\\PinProxyNativeStop_" +
-            std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+        started = GetTickCount64();
+        auto suffix = std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(started);
+        stop_event_name = L"Local\\PinProxyNativeStop_" + suffix;
+        ready_event_name = L"Local\\PinProxyNativeReady_" + suffix;
         stop_event = CreateEventW(nullptr, TRUE, FALSE, stop_event_name.c_str());
-        return stop_event != nullptr && GetLastError() != ERROR_ALREADY_EXISTS;
+        if (!stop_event || GetLastError() == ERROR_ALREADY_EXISTS) return false;
+        ready_event = CreateEventW(nullptr, TRUE, FALSE, ready_event_name.c_str());
+        return ready_event && GetLastError() != ERROR_ALREADY_EXISTS;
     }
 
     void stop() {
@@ -89,11 +102,27 @@ struct BackendProcess {
     }
 };
 
+std::wstring backend_failure(DWORD code) {
+    const wchar_t* details = L"请查看后端日志。";
+    switch (code) {
+    case 2: details = L"请检查配置，并确认托盘和后端来自同一版本。"; break;
+    case 5: details = L"请使用管理员权限启动，并检查驱动是否允许加载。"; break;
+    case 10: details = L"无法加载 WinDivert 运行库，请完整解压同一版本的软件包。"; break;
+    case 11: details = L"驱动初始化或接收数据失败，请查看后端日志。"; break;
+    case 12: details = L"无法连接托盘控制事件，请退出并重新启动 PinProxy。"; break;
+    case 13: details = L"代理运行异常，请查看后端日志。"; break;
+    case 20: details = L"本地反射端口不可用，请检查是否被占用，或设置其他端口。"; break;
+    }
+    return L"代理后端已退出（" + std::to_wstring(code) + L"）。" + details;
+}
+
 class TrayApp {
 public:
     int run(HINSTANCE instance) {
         instance_ = instance;
-        config_ = load_tray_config();
+        std::wstring warning;
+        config_ = load_tray_config(native_config_path(), &warning);
+        backup_config_ = !warning.empty();
         taskbar_created_message_ = RegisterWindowMessageW(L"TaskbarCreated");
 
         WNDCLASSW wc{};
@@ -108,8 +137,14 @@ public:
             return 1;
         }
 
+        // Explorer broadcasts this from a non-elevated process.
+        if (taskbar_created_message_) ChangeWindowMessageFilterEx(hwnd_, taskbar_created_message_, MSGFLT_ALLOW, nullptr);
         add_tray_icon();
-        SetTimer(hwnd_, kTimerBackend, 1000, nullptr);
+        if (!SetTimer(hwnd_, kTimerBackend, 1000, nullptr)) {
+            Shell_NotifyIconW(NIM_DELETE, &nid_);
+            return 1;
+        }
+        if (backup_config_) MessageBoxW(hwnd_, warning.c_str(), L"PinProxy", MB_ICONWARNING);
         if (config_.auto_start_backend && !config_.selected_processes.empty()) {
             start_backend();
         }
@@ -147,37 +182,57 @@ private:
         }
 
         if (message == kTrayMessage && IsWindowEnabled(hwnd_)) {
-            if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU || LOWORD(lparam) == NIN_KEYSELECT) {
+            if (LOWORD(lparam) == NIN_BALLOONUSERCLICK) {
+                if (!last_failure_.empty()) error(last_failure_);
+            } else if (LOWORD(lparam) == WM_RBUTTONUP || LOWORD(lparam) == WM_CONTEXTMENU || LOWORD(lparam) == NIN_KEYSELECT) {
                 show_menu();
             }
             return 0;
         }
 
         switch (message) {
-        case WM_COMMAND:
-            handle_command(LOWORD(wparam));
-            return 0;
         case WM_TIMER:
-            if (wparam == kTimerBackend && backend_.pi.hProcess && !backend_.running()) {
+            if (wparam != kTimerBackend) return 0;
+            if (!icon_registered_) add_tray_icon();
+            if (backend_.pi.hProcess && !backend_.running()) {
                 DWORD code = 0;
                 GetExitCodeProcess(backend_.pi.hProcess, &code);
                 backend_.close_handles();
-                if (!exiting_) {
-                    std::wstring message_text = L"代理后端已退出，退出码 " + std::to_wstring(code);
-                    nid_.uFlags = NIF_INFO;
-                    wcscpy_s(nid_.szInfoTitle, L"PinProxy");
-                    wcscpy_s(nid_.szInfo, message_text.c_str());
-                    nid_.dwInfoFlags = NIIF_WARNING;
-                    Shell_NotifyIconW(NIM_MODIFY, &nid_);
-                    nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-                }
+                notify_failure(backend_failure(code));
+            } else if (backend_.running() && !backend_.ready() && GetTickCount64() - backend_.started > 15000) {
+                backend_.stop();
+                notify_failure(L"代理启动超时，已停止后端。请检查驱动和软件包版本。");
             }
+            update_tip();
             return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;
         }
         return DefWindowProcW(hwnd_, message, wparam, lparam);
+    }
+
+    void notify_failure(std::wstring message) {
+        last_failure_ = std::move(message);
+        auto notification = nid_;
+        notification.uFlags = NIF_INFO;
+        wcscpy_s(notification.szInfoTitle, L"PinProxy");
+        wcscpy_s(notification.szInfo, last_failure_.c_str());
+        notification.dwInfoFlags = NIIF_WARNING;
+        Shell_NotifyIconW(NIM_MODIFY, &notification);
+    }
+
+    std::wstring status() const {
+        auto state = !backend_.running() ? L"代理未启用" : backend_.ready() ? L"代理运行中" : L"代理启动中";
+        return std::wstring(L"PinProxy · ") + state + L" · 已选 " +
+            std::to_wstring(config_.selected_processes.size()) + L" 项";
+    }
+
+    void update_tip() {
+        auto value = status();
+        if (!icon_registered_ || value == nid_.szTip) return;
+        wcscpy_s(nid_.szTip, value.c_str());
+        icon_registered_ = Shell_NotifyIconW(NIM_MODIFY, &nid_) != FALSE;
     }
 
     void add_tray_icon() {
@@ -196,10 +251,9 @@ private:
         nid_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         nid_.uCallbackMessage = kTrayMessage;
         nid_.hIcon = icon_;
-        wcscpy_s(nid_.szTip, L"PinProxy");
-        if (!Shell_NotifyIconW(NIM_ADD, &nid_)) {
-            Shell_NotifyIconW(NIM_MODIFY, &nid_);
-        }
+        wcscpy_s(nid_.szTip, status().c_str());
+        icon_registered_ = Shell_NotifyIconW(NIM_ADD, &nid_) || Shell_NotifyIconW(NIM_MODIFY, &nid_);
+        if (!icon_registered_) return;
         nid_.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &nid_);
     }
@@ -208,13 +262,13 @@ private:
         HMENU menu = CreatePopupMenu();
         bool running = backend_.running();
         bool empty = config_.selected_processes.empty();
-        auto status = std::wstring(running ? L"PinProxy · 代理运行中" : L"PinProxy · 代理未启用") +
-            L" · 已选 " + std::to_wstring(config_.selected_processes.size()) + L" 项";
-        AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, status.c_str());
+        AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, status().c_str());
+        if (!last_failure_.empty()) AppendMenuW(menu, MF_STRING | MF_DISABLED, 0, last_failure_.c_str());
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(menu, MF_STRING, kCmdSelectProcesses, L"选择代理进程…");
         AppendMenuW(menu, MF_STRING | (empty ? MF_GRAYED : 0), kCmdClearProcesses, L"清空代理进程选择");
-        AppendMenuW(menu, MF_STRING | (running ? MF_CHECKED : (empty ? MF_GRAYED : 0)), kCmdToggleBackend, L"启用代理");
+        AppendMenuW(menu, MF_STRING | (empty ? MF_GRAYED : 0), running ? kCmdStopBackend : kCmdStartBackend,
+            running ? L"停止代理" : L"启用代理");
         AppendMenuW(menu, MF_STRING | (running ? 0 : MF_GRAYED), kCmdRestartBackend, L"重启代理");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         auto proxy = L"代理端点  " + config_.proxy;
@@ -234,6 +288,7 @@ private:
         DestroyMenu(menu);
         PostMessageW(hwnd_, WM_NULL, 0, 0);
         if (id) handle_command(id);
+        if (id != kCmdExit) update_tip();
     }
 
     void error(const std::wstring& message) const {
@@ -243,8 +298,11 @@ private:
     void handle_command(UINT id) {
         TrayConfig next = config_;
         switch (id) {
-        case kCmdToggleBackend:
-            backend_.running() ? backend_.stop() : start_backend();
+        case kCmdStartBackend:
+            start_backend();
+            break;
+        case kCmdStopBackend:
+            backend_.stop();
             break;
         case kCmdRestartBackend:
             backend_.stop();
@@ -289,7 +347,6 @@ private:
             break;
         }
         case kCmdExit:
-            exiting_ = true;
             backend_.stop();
             DestroyWindow(hwnd_);
             break;
@@ -300,17 +357,35 @@ private:
         bool changed = next.selected_processes != config_.selected_processes ||
             next.proxy != config_.proxy || next.reflection_port != config_.reflection_port;
         if (!changed && next.auto_start_backend == config_.auto_start_backend) return;
-        if (!save_tray_config(next)) return error(L"保存配置失败，继续使用原配置。请检查配置目录权限。");
+        ProxyEndpoint endpoint;
+        std::wstring reason;
+        if (!parse_proxy_endpoint(next.proxy, endpoint, reason)) return error(reason);
+        if (conflicts_with_listener(endpoint, next.reflection_port)) {
+            return error(L"本地代理和反射监听不能使用同一端口，请更改其中一个端口。");
+        }
+        if (!fits_command_line(next)) return error(L"进程名单太长，请减少勾选项后重试。");
+        if (!save_tray_config(next, native_config_path(), backup_config_)) {
+            return error(L"备份或保存配置失败，继续使用原配置。请检查配置目录权限和磁盘空间。");
+        }
+        backup_config_ = false;
         config_ = next;
+        last_failure_.clear();
         if (changed && backend_.running()) {
             backend_.stop();
             if (!config_.selected_processes.empty()) start_backend();
         }
     }
 
+    // Reserve room for the two event names, option names, port, quotes and trailing NUL.
+    bool fits_command_line(const TrayConfig& config) const {
+        return 2 * module_directory().native().size() + native_backend_log_path().native().size() +
+            config.proxy.size() + join_process_names(config.selected_processes).size() + 320 <= 32767;
+    }
+
     void start_backend() {
         if (config_.selected_processes.empty() || backend_.running()) return;
         if (!is_administrator()) return error(L"请以管理员身份启动 PinProxy。");
+        if (!fits_command_line(config_)) return error(L"进程名单太长，请减少勾选项后重试。");
 
         ProxyEndpoint endpoint;
         std::wstring reason;
@@ -336,11 +411,13 @@ private:
             L" --proxy-port " + std::to_wstring(config_.reflection_port) +
             L" --log \"" + native_backend_log_path().wstring() + L"\"" +
             L" --windivert-dir \"" + (dir / L".").wstring() + L"\"" +
-            L" --stop-event \"" + backend_.stop_event_name + L"\"";
+            L" --stop-event \"" + backend_.stop_event_name + L"\"" +
+            L" --ready-event \"" + backend_.ready_event_name + L"\"";
 
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         auto& pi = backend_.pi;
+        last_failure_.clear();
         // Bind the suspended child before it can start intercepting traffic.
         if (!CreateProcessW(backend_path.c_str(), command.data(), nullptr, nullptr, FALSE,
                 CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, dir.c_str(), &si, &pi) ||
@@ -365,7 +442,9 @@ private:
     TrayConfig config_;
     BackendProcess backend_;
     UINT taskbar_created_message_ = 0;
-    bool exiting_ = false;
+    bool icon_registered_ = false;
+    bool backup_config_ = false;
+    std::wstring last_failure_;
 };
 
 } // namespace

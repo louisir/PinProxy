@@ -6,6 +6,7 @@ artifacts/
 *.tar
 *.tar.gz
 TestResults/
+__pycache__/
 CMakeUserPresets.json
 CMakeCache.txt
 CMakeFiles/

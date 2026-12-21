@@ -1,11 +1,21 @@
+using PinProxy.Core;
+
 namespace PinProxy.WinDivert;
 
 internal sealed class BackendLog : IDisposable
 {
     private readonly object _lock = new();
-    private readonly StreamWriter? _writer;
+    private readonly string? _path;
+    private readonly long _rotateAt;
+    private StreamWriter? _writer;
 
-    public BackendLog(string? path)
+    public BackendLog(string? path) : this(path,
+        string.Equals(path, TrayConfigStore.WinDivertLogPath, StringComparison.OrdinalIgnoreCase)
+            ? 5 * 1024 * 1024 : long.MaxValue)
+    {
+    }
+
+    internal BackendLog(string? path, long rotateAt)
     {
         if (string.IsNullOrWhiteSpace(path))
         {
@@ -18,11 +28,13 @@ internal sealed class BackendLog : IDisposable
             Directory.CreateDirectory(directory);
         }
 
-        _writer = new StreamWriter(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
-        {
-            AutoFlush = true
-        };
+        _path = path;
+        _rotateAt = rotateAt;
+        _writer = Open(path);
     }
+
+    private static StreamWriter Open(string path) =>
+        new(new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite)) { AutoFlush = true };
 
     public void Info(string message) => Write("INFO", message);
 
@@ -35,16 +47,43 @@ internal sealed class BackendLog : IDisposable
         var line = $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss.fff zzz} [{level}] {message}";
         lock (_lock)
         {
-            Console.WriteLine(line);
-            _writer?.WriteLine(line);
+            try { Console.WriteLine(line); }
+            catch (IOException) { /* A parent process may have closed its pipe. */ }
+
+            if (_writer is null || _path is null) return;
+            try
+            {
+                if (_writer.BaseStream.Position >= _rotateAt)
+                {
+                    _writer.Dispose();
+                    File.Move(_path, _path + ".1", overwrite: true);
+                    _writer = Open(_path);
+                }
+
+                _writer.WriteLine(line);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A full disk or a locked archive must not stop packet reinjection.
+                CloseWriter();
+                try { Console.Error.WriteLine($"Log file disabled: {ex.Message}"); }
+                catch (IOException) { }
+            }
         }
+    }
+
+    private void CloseWriter()
+    {
+        try { _writer?.Dispose(); }
+        catch (IOException) { }
+        _writer = null;
     }
 
     public void Dispose()
     {
         lock (_lock)
         {
-            _writer?.Dispose();
+            CloseWriter();
         }
     }
 }

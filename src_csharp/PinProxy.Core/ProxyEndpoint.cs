@@ -1,3 +1,5 @@
+using System.Net;
+
 namespace PinProxy.Core;
 
 public sealed record ProxyEndpoint(string Scheme, string Host, int Port)
@@ -12,6 +14,17 @@ public sealed record ProxyEndpoint(string Scheme, string Host, int Port)
     public bool IsSocks => Scheme.StartsWith("socks", StringComparison.OrdinalIgnoreCase);
 
     public bool IsHttpLike => Scheme == "http";
+
+    // The reflection listener binds all IPv4 interfaces. An IPv6-only proxy
+    // on ::1 can still share its numeric port.
+    public bool ConflictsWithReflectionPort(ushort port)
+    {
+        if (port != Port) return false;
+        if (Host.TrimEnd('.').Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        if (!IPAddress.TryParse(Host, out var address)) return false;
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        return address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && IPAddress.IsLoopback(address);
+    }
 
     public override string ToString()
     {
@@ -60,6 +73,16 @@ public sealed record ProxyEndpoint(string Scheme, string Host, int Port)
         {
             error = $"Proxy endpoint is missing a host: {value}";
             return false;
+        }
+
+        if (IPAddress.TryParse(uri.DnsSafeHost, out var ip))
+        {
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            if (ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.Equals(IPAddress.Broadcast))
+            {
+                error = "请输入有效的上游代理地址，例如 127.0.0.1。";
+                return false;
+            }
         }
 
         var colon = authority.LastIndexOf(':');

@@ -6,29 +6,42 @@ namespace {
 constexpr wchar_t kDirectProcesses[] =
     L"v2rayN.exe;wv2ray.exe;v2ray.exe;xray.exe;sing-box.exe;PinProxy.exe;PinProxy.WinDivert.exe";
 
-std::wstring read_text_file(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) {
-        return {};
-    }
+constexpr size_t kMaxConfigSize = 256 * 1024;
 
-    std::string bytes((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-    return widen_utf8(bytes);
+std::optional<std::wstring> read_config(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    auto length = static_cast<std::streamoff>(file.tellg());
+    if (!file || length < 1 || static_cast<size_t>(length) > kMaxConfigSize) return std::nullopt;
+    std::string bytes(static_cast<size_t>(length), '\0');
+    if (!file.seekg(0).read(bytes.data(), length) || bytes.find('\0') != std::string::npos) return std::nullopt;
+    if (bytes.starts_with("\xef\xbb\xbf")) bytes.erase(0, 3);
+    auto text = widen_utf8(bytes);
+    if (narrow_utf8(text) != bytes) return std::nullopt;
+    return text;
 }
 
-bool write_text_file(const std::filesystem::path& path, const std::wstring& text) {
+bool write_text_file(const std::filesystem::path& path, const std::wstring& text, bool backup_original) {
     std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
+    if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) return false;
-    auto pending = path;
-    pending += L".tmp";
-    std::ofstream file(pending, std::ios::binary | std::ios::trunc);
     auto bytes = narrow_utf8(text);
-    file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    file.close();
-    if (file && MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        return true;
+    if (bytes.empty() || bytes.size() > kMaxConfigSize) return false;
+    // An elevated tray must not truncate a pre-existing file or link in AppData.
+    auto suffix = L"." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+    auto pending = path;
+    pending += suffix + L".tmp";
+    HANDLE file = CreateFileW(pending.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(file, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) &&
+        written == bytes.size() && FlushFileBuffers(file);
+    CloseHandle(file);
+    if (ok && backup_original) {
+        auto backup = path;
+        backup += suffix + L".bak";
+        ok = CopyFileW(path.c_str(), backup.c_str(), TRUE) || GetLastError() == ERROR_FILE_NOT_FOUND;
     }
+    if (ok && MoveFileExW(pending.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
     std::filesystem::remove(pending, ec);
     return false;
 }
@@ -44,11 +57,9 @@ std::map<std::wstring, std::wstring> parse_key_values(const std::wstring& text) 
         }
 
         auto eq = line.find(L'=');
-        if (eq == std::wstring::npos) {
-            continue;
-        }
-
-        result[to_lower(trim(line.substr(0, eq)))] = trim(line.substr(eq + 1));
+        if (eq == std::wstring::npos) return {};
+        auto key = to_lower(trim(line.substr(0, eq)));
+        if (key.empty() || !result.emplace(key, trim(line.substr(eq + 1))).second) return {};
     }
 
     return result;
@@ -57,6 +68,33 @@ std::map<std::wstring, std::wstring> parse_key_values(const std::wstring& text) 
 std::wstring basename_from_path(const std::wstring& path) {
     auto slash = path.find_last_of(L"\\/");
     return slash == std::wstring::npos ? path : path.substr(slash + 1);
+}
+
+void append_log(const std::filesystem::path& path, const std::string& line) {
+    constexpr uint64_t max_bytes = 5 * 1024 * 1024;
+    // Open once for the size check and append. Never follow a log file link from an elevated process.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (file == INVALID_HANDLE_VALUE) return;
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(file, &info) || info.nNumberOfLinks != 1 ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            CloseHandle(file);
+            return;
+        }
+        auto size = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+        if (size + line.size() <= max_bytes) {
+            DWORD written = 0;
+            WriteFile(file, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+            CloseHandle(file);
+            return;
+        }
+        CloseHandle(file);
+        auto previous = path;
+        previous += L".1";
+        if (!MoveFileExW(path.c_str(), previous.c_str(), MOVEFILE_REPLACE_EXISTING)) return;
+    }
 }
 
 } // namespace
@@ -219,34 +257,46 @@ std::filesystem::path native_backend_log_path() {
     return app_data_dir() / L"native-windivert-backend.log";
 }
 
-TrayConfig load_tray_config(const std::filesystem::path& path) {
+TrayConfig load_tray_config(const std::filesystem::path& path, std::wstring* warning) {
     TrayConfig config;
-    auto values = parse_key_values(read_text_file(path));
-    if (values.contains(L"proxy")) {
-        config.proxy = values[L"proxy"];
+    if (warning) warning->clear();
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec) return config;
+    auto text = read_config(path);
+    auto values = parse_key_values(text.value_or(L""));
+    ProxyEndpoint endpoint;
+    std::wstring error;
+    // Never combine a partial file with defaults and then auto-start on the wrong proxy.
+    if (values[L"configversion"] != L"1" || !values.contains(L"processes") ||
+        (values[L"autostartbackend"] != L"0" && values[L"autostartbackend"] != L"1") ||
+        !parse_port(values[L"reflectionport"], config.reflection_port) ||
+        !parse_proxy_endpoint(values[L"proxy"], endpoint, error) ||
+        conflicts_with_listener(endpoint, config.reflection_port) ||
+        !parse_process_selection(values[L"processes"], config.selected_processes, error)) {
+        if (warning) *warning = L"配置无法读取、格式错误或端口冲突，已暂停自动启用代理。\n"
+            L"本次使用默认配置。下次保存时会先备份原文件。\n" + path.wstring();
+        return {};
     }
-    if (values.contains(L"autostartbackend")) {
-        config.auto_start_backend = values[L"autostartbackend"] == L"1";
-    }
-    if (values.contains(L"reflectionport")) {
-        parse_port(values[L"reflectionport"], config.reflection_port);
-    }
-    if (values.contains(L"processes")) {
-        std::wstring error;
-        parse_process_selection(values[L"processes"], config.selected_processes, error);
-    }
-
+    config.proxy = proxy_to_string(endpoint);
+    config.auto_start_backend = values[L"autostartbackend"] == L"1";
     return config;
 }
 
-bool save_tray_config(const TrayConfig& config, const std::filesystem::path& path) {
+bool save_tray_config(const TrayConfig& config, const std::filesystem::path& path, bool backup_original) {
+    ProxyEndpoint endpoint;
+    std::wstring error;
+    if (!config.reflection_port || !parse_proxy_endpoint(config.proxy, endpoint, error) ||
+        conflicts_with_listener(endpoint, config.reflection_port)) return false;
+    for (const auto& name : config.selected_processes) {
+        if (name.empty() || normalize_process_name(name) != name || is_direct_process(name)) return false;
+    }
     std::wostringstream output;
     output << L"configVersion=1\n";
-    output << L"proxy=" << config.proxy << L"\n";
+    output << L"proxy=" << proxy_to_string(endpoint) << L"\n";
     output << L"autoStartBackend=" << (config.auto_start_backend ? L"1" : L"0") << L"\n";
     output << L"reflectionPort=" << config.reflection_port << L"\n";
     output << L"processes=" << join_process_names(config.selected_processes) << L"\n";
-    return write_text_file(path, output.str());
+    return write_text_file(path, output.str(), backup_original);
 }
 
 bool parse_port(const std::wstring& value, uint16_t& port) {
@@ -260,7 +310,7 @@ bool parse_port(const std::wstring& value, uint16_t& port) {
 bool parse_proxy_endpoint(const std::wstring& text, ProxyEndpoint& endpoint, std::wstring& error) {
     auto value = trim(text);
     if (value.empty()) {
-        error = L"Proxy endpoint is empty.";
+        error = L"请输入代理端点，例如 socks5://127.0.0.1:10808。";
         return false;
     }
 
@@ -271,37 +321,56 @@ bool parse_proxy_endpoint(const std::wstring& text, ProxyEndpoint& endpoint, std
         scheme = L"socks5";
     }
     if (scheme != L"socks5" && scheme != L"http") {
-        error = L"Unsupported proxy scheme. Use socks5 or http.";
+        error = L"仅支持 socks5:// 和 http:// 代理。";
         return false;
     }
 
     auto colon = rest.rfind(L':');
     if (colon == std::wstring::npos || colon == 0 || colon + 1 >= rest.size()) {
-        error = L"Proxy endpoint must include host and port.";
+        error = L"请同时填写代理地址和端口，例如 127.0.0.1:10808。";
         return false;
     }
 
     uint16_t port;
     if (!parse_port(rest.substr(colon + 1), port)) {
-        error = L"Proxy endpoint port is invalid.";
+        error = L"代理端口必须是 1 到 65535 的数字。";
         return false;
     }
 
     auto host = rest.substr(0, colon);
+    if (host.find(L'\0') != std::wstring::npos) {
+        error = L"代理地址包含非法字符。";
+        return false;
+    }
     if (host.front() == L'[' && host.back() == L']') {
         host = host.substr(1, host.size() - 2);
         IN6_ADDR ipv6{};
         if (InetPtonW(AF_INET6, host.c_str(), &ipv6) != 1) {
-            error = L"Invalid IPv6 proxy host.";
+            error = L"IPv6 代理地址无效，例如 [::1]:10808。";
             return false;
         }
-    } else if (host.find_first_of(L"\"'@:/\\?#[]<>| \t\r\n") != std::wstring::npos ||
-               host.find(L'\0') != std::wstring::npos) {
-        error = L"Invalid host. Use host:port without credentials or a URL path.";
-        return false;
+    } else {
+        if (host.back() == L'.') host.pop_back();
+        IN_ADDR address{};
+        const bool numeric = host.find_first_not_of(L"0123456789.") == std::wstring::npos;
+        if (host.empty() || host.size() > 253 || host.front() == L'.' || host.back() == L'.' ||
+            host.find(L"..") != std::wstring::npos ||
+            std::any_of(host.begin(), host.end(), [](wchar_t ch) {
+                return !IsCharAlphaNumericW(ch) && ch != L'-' && ch != L'.' && ch != L'_';
+            }) || (numeric && InetPtonW(AF_INET, host.c_str(), &address) != 1)) {
+            error = L"代理地址无效，请使用主机名或 IP 地址，勿填写账号、密码或路径。";
+            return false;
+        }
     }
     endpoint = {scheme, host, port};
     return true;
+}
+
+bool conflicts_with_listener(const ProxyEndpoint& endpoint, uint16_t port) {
+    if (endpoint.port != port) return false;
+    uint32_t address = 0;
+    return to_lower(endpoint.host) == L"localhost" ||
+        (parse_ipv4(endpoint.host, address) && (address == 0 || (address >> 24) == 127));
 }
 
 std::wstring proxy_to_string(const ProxyEndpoint& endpoint) {
@@ -422,7 +491,12 @@ bool parse_ipv4(const std::wstring& text, uint32_t& address_be) {
     return true;
 }
 
-Log::Log(std::filesystem::path path) : path_(std::move(path)) {}
+Log::Log(std::filesystem::path path) : path_(std::move(path)) {
+    if (!path_.parent_path().empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(path_.parent_path(), ec);
+    }
+}
 
 void Log::info(const std::wstring& message) { write(L"INFO", message); }
 void Log::warn(const std::wstring& message) { write(L"WARN", message); }
@@ -435,15 +509,11 @@ void Log::write(const wchar_t* level, const std::wstring& message) {
     swprintf_s(prefix, L"%04u-%02u-%02u %02u:%02u:%02u [%s] ",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, level);
 
-    auto line = std::wstring(prefix) + message + L"\n";
+    auto line = std::wstring(prefix) + message;
+    std::replace_if(line.begin(), line.end(), [](wchar_t c) { return c < L' '; }, L' ');
+    line += L"\n";
     std::lock_guard lock(mutex_);
-    if (!path_.empty()) {
-        std::error_code ec;
-        std::filesystem::create_directories(path_.parent_path(), ec);
-        std::ofstream file(path_, std::ios::binary | std::ios::app);
-        auto bytes = narrow_utf8(line);
-        file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    }
+    if (!path_.empty()) append_log(path_, narrow_utf8(line));
     fwprintf(stderr, L"%ls", line.c_str());
 }
 

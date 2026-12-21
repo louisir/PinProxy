@@ -33,6 +33,12 @@ internal static class Program
             return 2;
         }
 
+        if (proxy.ConflictsWithReflectionPort(options.ProxyPort))
+        {
+            Console.Error.WriteLine("error: The local proxy and the reflection listener cannot use the same IPv4 port.");
+            return 2;
+        }
+
         if (!ProcessNameRules.TryParseSelection(options.Processes, out var processNames, out var selectionError))
         {
             Console.Error.WriteLine($"error: {selectionError}");
@@ -95,6 +101,7 @@ internal static class Program
         try
         {
             using var stop = options.StopEvent is null ? null : EventWaitHandle.OpenExisting(options.StopEvent);
+            using var ready = options.ReadyEvent is null ? null : EventWaitHandle.OpenExisting(options.ReadyEvent);
             log.Info("starting PinProxy WinDivert backend");
             log.Info($"proxy={proxy}");
             log.Info($"reflectionPort={options.ProxyPort}");
@@ -109,7 +116,7 @@ internal static class Program
             });
             try
             {
-                await new TcpRedirector(settings).RunAsync(cts.Token).ConfigureAwait(false);
+                await new TcpRedirector(settings).RunAsync(cts.Token, ready).ConfigureAwait(false);
             }
             finally
             {
@@ -163,6 +170,7 @@ internal static class Program
           --log <path>             Log file path.
           --windivert-dir <dir>    Directory containing WinDivert.dll and WinDivert64.sys.
           --stop-event <name>      Named event signaled by the tray for graceful shutdown.
+          --ready-event <name>     Signaled once the listener and WinDivert are ready.
           --dry-run                Print configuration without opening WinDivert.
           -h, --help               Show help.
 

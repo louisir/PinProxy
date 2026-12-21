@@ -55,3 +55,7 @@ foreach(client IN ITEMS SelectedA SelectedB Unselected)
 endforeach()
 add_test(NAME Loopback COMMAND PinProxy.LoopbackTests)
 set_tests_properties(Selection Backend Loopback PROPERTIES TIMEOUT 30)
+
+# Only the isolated Windows integration job uses this client. Never package it.
+add_executable(PinProxy.TestClient EXCLUDE_FROM_ALL tests/driver_client.cpp)
+target_link_libraries(PinProxy.TestClient PRIVATE pinproxy_common)

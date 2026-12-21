@@ -28,7 +28,7 @@ internal sealed class TcpRedirector
         _findOwner = findOwner ?? new TcpOwnerResolver(settings.Log).FindOwner;
     }
 
-    public async Task RunAsync(CancellationToken cancellationToken)
+    public async Task RunAsync(CancellationToken cancellationToken, EventWaitHandle? ready = null)
     {
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         using var divertStop = new CancellationTokenSource();
@@ -37,7 +37,7 @@ internal sealed class TcpRedirector
         {
             using var relay = new TransparentTcpRelay(_settings, _flowMap);
             var relayTask = relay.RunAsync(stop.Token);
-            divertTask = Task.Run(() => DivertLoop(divertStop.Token, stop.Token), divertStop.Token);
+            divertTask = Task.Run(() => DivertLoop(divertStop.Token, stop.Token, ready), divertStop.Token);
             await Task.WhenAny(relayTask, divertTask).ConfigureAwait(false);
             // Translate the reflected sockets' last FIN/RST before closing the driver.
             stop.Cancel();
@@ -50,7 +50,7 @@ internal sealed class TcpRedirector
         }
     }
 
-    private void DivertLoop(CancellationToken cancellationToken, CancellationToken relayStop)
+    private void DivertLoop(CancellationToken cancellationToken, CancellationToken relayStop, EventWaitHandle? ready)
     {
         const string filter = "outbound and ip and tcp and !loopback";
         _settings.Log.Info($"opening WinDivert with filter: {filter}");
@@ -65,6 +65,7 @@ internal sealed class TcpRedirector
             _settings.Log.Info($"WinDivert opened with filter: {filter}");
             var packet = new byte[WinDivertNative.MtuMax];
             var lastSweep = Environment.TickCount64;
+            if (!relayStop.IsCancellationRequested) ready?.Set();
             // ShutdownRecv leaves queued packets available to reinject.
             while (true)
             {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include <stop_token>
 
 namespace pinproxy {
 
@@ -78,8 +79,16 @@ struct Settings {
     std::filesystem::path log_path;
     std::filesystem::path windivert_dir;
     std::wstring stop_event_name;
+    std::wstring ready_event_name;
+    bool test_net = false;
     bool dry_run = false;
 };
+
+inline const char* capture_filter(bool test_net) {
+    // Both the original connection and the listener reply have the same outbound destination IP.
+    return test_net ? "outbound and ip and tcp and !loopback and ip.DstAddr == 203.0.113.7"
+                    : "outbound and ip and tcp and !loopback";
+}
 
 inline bool should_bypass_destination(const Settings& settings, uint32_t address, uint16_t port) {
     uint32_t proxy_address = 0;
@@ -109,6 +118,7 @@ struct FlowMapping {
     FlowTuple reply;
     ProcessOwner owner;
     uint32_t initial_sequence;
+    std::stop_source lifetime{};
 };
 
 enum class Route { direct, reflected, drop };
@@ -116,7 +126,7 @@ enum class Route { direct, reflected, drop };
 class FlowMap {
     using Clock = std::chrono::steady_clock;
     struct Entry {
-        std::shared_ptr<const FlowMapping> mapping;
+        std::shared_ptr<FlowMapping> mapping;
         Clock::time_point last_activity;
         bool claimed = false;
     };
@@ -203,13 +213,14 @@ public:
         std::lock_guard lock(mutex_);
         auto it = by_original_.find(tuple);
         if (opening) {
-            const bool selected = owner && owner->pid && owner->pid != GetCurrentProcessId() &&
+            const bool selected = owner && owner->pid > 4 && owner->pid != GetCurrentProcessId() &&
                 settings.selected_processes.contains(to_lower(owner->name)) && !is_direct_process(owner->name);
             if (it != by_original_.end() && (!selected || it->second.mapping->owner.pid != owner->pid ||
                     it->second.mapping->initial_sequence != packet.sequence())) {
                 // Late packets can outlive the original TCP tuple. Reserve the old
                 // reflected port until the relay is gone and the tuple is quiet.
                 const auto& old = it->second.mapping;
+                old->lifetime.request_stop();
                 retired_.emplace(old->reply, Retired{old, Clock::now()});
                 by_reply_.erase(old->reply);
                 by_original_.erase(it);

@@ -7,7 +7,9 @@ internal static class BackendTests
 {
     public static readonly (string Name, Action Body)[] Cases =
     [
-        ("guards CLI dry run and reads the tray stop event", ParsesOptions),
+        ("guards CLI dry run and reads the tray startup and stop events", ParsesOptions),
+        ("dry run never signals readiness or accepts a local listener conflict", DryRunReadiness),
+        ("rotates tray logs and keeps running if the archive is locked", RotatesLog),
         ("resolves the live TCP owner by all four endpoint fields", FindsOwner),
         ("checks IPv4/TCP lengths and skips fragments", ChecksHeaders),
         ("reflects two selected processes without mixing source ports", ReflectsMultiple),
@@ -16,6 +18,7 @@ internal static class BackendTests
         ("admits each reflected connection once and keeps active relays", ChecksLifetime),
         ("handles IPv6 upstream with IPv4 destination on same port", ChecksProxyAddress),
         ("SOCKS5 requests the original destination and handles a domain reply", Socks5Handshake),
+        ("SOCKS5 rejects an empty domain in a success response", EmptyDomain),
         ("HTTP CONNECT preserves tunneled bytes and rejects invalid status", HttpHandshake),
         ("TCP half-close allows a delayed response", HalfClose)
     ];
@@ -32,11 +35,71 @@ internal static class BackendTests
     {
         var options = BackendOptions.Parse(["--processes", "--dry-run"]);
         Assert.True(options.Errors.Count > 0 && options.DryRun);
-        options = BackendOptions.Parse(["--processes=My App;Browser", "--stop-event", @"Local\Test", "--dry-run"]);
+        options = BackendOptions.Parse(["--processes=My App;Browser", "--stop-event", @"Local\Test",
+            "--ready-event", @"Local\Ready", "--dry-run"]);
         Assert.Equal(0, options.Errors.Count);
         Assert.Equal(@"Local\Test", options.StopEvent);
+        Assert.Equal(@"Local\Ready", options.ReadyEvent);
         Assert.Equal("My App;Browser", options.Processes);
         Assert.True(BackendOptions.Parse(["--proxy-port", "+80"]).Errors.Count > 0);
+        Assert.True(BackendOptions.Parse(["--ready-event="]).Errors.Count > 0);
+        Assert.True(BackendOptions.Parse(["--ready-event", "--dry-run"]).Errors.Count > 0);
+    }
+
+    private static void DryRunReadiness()
+    {
+        var name = $@"Local\PinProxyTestReady_{Guid.NewGuid():N}";
+        using var signal = new EventWaitHandle(false, EventResetMode.ManualReset, name);
+        var original = Console.Error;
+        using var errors = new StringWriter();
+        try
+        {
+            Console.SetError(errors);
+            foreach (var (proxy, expected) in new[] { ("127.0.0.1:10808", 0), ("localhost:34010", 2) })
+            {
+                var result = PinProxy.WinDivert.Program.Main(
+                    ["--dry-run", "--processes=test", "--ready-event", name, "--proxy", proxy]).GetAwaiter().GetResult();
+                Assert.Equal(expected, result);
+                Assert.False(signal.WaitOne(0));
+            }
+
+            Assert.Contains("same IPv4 port", errors.ToString());
+        }
+        finally
+        {
+            Console.SetError(original);
+        }
+    }
+
+    private static void RotatesLog()
+    {
+        var directory = Directory.CreateTempSubdirectory("PinProxy.LogTest-");
+        var path = Path.Combine(directory.FullName, "test.log");
+        var original = Console.Error;
+        using var errors = new StringWriter();
+        try
+        {
+            Console.SetError(errors);
+            using (var log = new BackendLog(path, rotateAt: 1))
+            {
+                log.Info("first");
+                log.Info("second");
+                Assert.Contains("first", File.ReadAllText(path + ".1"));
+                using var locked = new FileStream(path + ".1", FileMode.Open, FileAccess.Read, FileShare.None);
+                log.Warn("rotation fails");
+                log.Info("still running");
+            }
+
+            Assert.Contains("Log file disabled", errors.ToString());
+            Assert.Contains("second", File.ReadAllText(path));
+        }
+        finally
+        {
+            Console.SetError(original);
+            File.Delete(path);
+            File.Delete(path + ".1");
+            directory.Delete();
+        }
     }
 
     private static void FindsOwner()
@@ -201,6 +264,22 @@ internal static class BackendTests
         byte[] request = [5, 1, 0, 5, 1, 0, 1, 203, 0, 113, 9, 1, 187];
         Assert.True(proxy.Output.ToArray().SequenceEqual(request));
         Assert.Equal(88, proxy.ReadByte());
+    }
+
+    private static void EmptyDomain()
+    {
+        var mapping = new FlowMapping(Original, Selected, 1, 51001);
+        using var proxy = new DuplexBuffer([5, 0, 5, 0, 0, 3, 0, 0, 80]);
+        try
+        {
+            UpstreamProxyConnector.ConnectSocks5Async(proxy, mapping, default).GetAwaiter().GetResult();
+        }
+        catch (InvalidOperationException ex)
+        {
+            Assert.Contains("empty domain", ex.Message);
+            return;
+        }
+        throw new Exception("SOCKS5 accepted an empty domain.");
     }
 
     private static void HttpHandshake()

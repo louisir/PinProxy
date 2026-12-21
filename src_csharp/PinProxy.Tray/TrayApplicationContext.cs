@@ -22,6 +22,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private TrayConfig _config;
     private Process? _backend;
     private EventWaitHandle? _stopEvent;
+    private EventWaitHandle? _readyEvent;
+    private long _startTicks;
     private BackendJob? _job;
     private bool _disposed;
 
@@ -70,14 +72,14 @@ internal sealed class TrayApplicationContext : ApplicationContext
         };
 
         // Check exits on the UI thread so a previous process cannot dispose a replacement.
-        _monitor.Tick += (_, _) => CheckBackendExit();
+        _monitor.Tick += (_, _) => CheckBackend();
         if (_config.ShouldAutoStart())
         {
             StartBackend();
         }
     }
 
-    private bool IsRunning => _backend is { HasExited: false };
+    private bool IsBackendAlive => _backend is { HasExited: false };
 
     private static Icon LoadApplicationIcon()
     {
@@ -100,12 +102,13 @@ internal sealed class TrayApplicationContext : ApplicationContext
     private void UpdateMenu()
     {
         var count = _config.SelectedProcessNames.Count;
-        var running = IsRunning;
-        var status = running ? "代理运行中" : "代理未启用";
+        var running = IsBackendAlive;
+        var status = !running ? "代理未启用" : _readyEvent is null ? "代理运行中" : "代理启动中";
         _status.Text = $"PinProxy · {status} · 已选 {count} 项";
-        _toggle.Checked = running;
+        _toggle.Text = running && _readyEvent is not null ? "取消启动" : "启用代理";
+        _toggle.Checked = running && _readyEvent is null;
         _toggle.Enabled = running || count > 0;
-        _restart.Enabled = running;
+        _restart.Enabled = running && _readyEvent is null;
         _clear.Enabled = count > 0;
         _autoStart.Checked = _config.AutoStartWinDivertBackend;
         _proxy.Text = $"代理端点  {_config.Proxy}";
@@ -170,7 +173,15 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void SaveConfig(TrayConfig next, bool restart = true)
     {
-        var resume = restart && IsRunning;
+        if ((next.Proxy != _config.Proxy || next.WinDivertReflectionPort != _config.WinDivertReflectionPort) &&
+            ProxyEndpoint.TryParse(next.Proxy, "socks5", out var endpoint, out _) &&
+            endpoint!.ConflictsWithReflectionPort(next.WinDivertReflectionPort))
+        {
+            ShowError("本地代理端口与反射端口冲突，请使用不同的端口。");
+            return;
+        }
+
+        var resume = restart && IsBackendAlive;
         if (resume && !StopBackend())
         {
             return;
@@ -194,7 +205,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void ToggleBackend()
     {
-        if (IsRunning)
+        if (IsBackendAlive)
         {
             StopBackend();
         }
@@ -206,7 +217,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
 
     private void StartBackend()
     {
-        if (IsRunning || _config.SelectedProcessNames.Count == 0)
+        if (IsBackendAlive || _config.SelectedProcessNames.Count == 0)
         {
             return;
         }
@@ -225,6 +236,12 @@ internal sealed class TrayApplicationContext : ApplicationContext
             return;
         }
 
+        if (endpoint.ConflictsWithReflectionPort(_config.WinDivertReflectionPort))
+        {
+            ShowError("本地代理端口与反射端口冲突，请使用不同的端口。");
+            return;
+        }
+
         var directory = AppContext.BaseDirectory;
         foreach (var file in new[] { "PinProxy.WinDivert.exe", "WinDivert.dll", "WinDivert64.sys" })
         {
@@ -236,6 +253,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
 
         var eventName = $@"Local\PinProxyStop_{Guid.NewGuid():N}";
+        var readyName = $@"Local\PinProxyReady_{Guid.NewGuid():N}";
         var startInfo = new ProcessStartInfo
         {
             FileName = Path.Combine(directory, "PinProxy.WinDivert.exe"),
@@ -251,7 +269,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
                 "--proxy-port", _config.WinDivertReflectionPort.ToString(CultureInfo.InvariantCulture),
                 "--log", TrayConfigStore.WinDivertLogPath,
                 "--windivert-dir", directory,
-                "--stop-event", eventName
+                "--stop-event", eventName,
+                "--ready-event", readyName
             }
         };
 
@@ -259,14 +278,16 @@ internal sealed class TrayApplicationContext : ApplicationContext
         {
             _job = new BackendJob();
             _stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
+            _readyEvent = new EventWaitHandle(false, EventResetMode.ManualReset, readyName);
             _backend = Process.Start(startInfo) ?? throw new InvalidOperationException("无法创建后端进程。");
             _job.Attach(_backend);
             // Normal messages are already written to the log by the backend itself.
             _backend.ErrorDataReceived += (_, e) => AppendError(e.Data);
             _backend.BeginErrorReadLine();
             _backend.BeginOutputReadLine();
+            _startTicks = Environment.TickCount64;
             _monitor.Start();
-            _notifyIcon.Text = $"PinProxy · 代理运行中 · 已选 {_config.SelectedProcessNames.Count} 项";
+            _notifyIcon.Text = "PinProxy · 代理启动中";
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or IOException or UnauthorizedAccessException)
         {
@@ -295,7 +316,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         }
         catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or IOException)
         {
-            if (IsRunning)
+            if (IsBackendAlive)
             {
                 ShowError($"停止代理失败。\n{ex.Message}");
                 return false;
@@ -306,10 +327,22 @@ internal sealed class TrayApplicationContext : ApplicationContext
         return true;
     }
 
-    private void CheckBackendExit()
+    private void CheckBackend()
     {
         if (_backend is not { HasExited: true } process)
         {
+            if (_readyEvent is null) return;
+            if (_readyEvent.WaitOne(0))
+            {
+                _readyEvent.Dispose();
+                _readyEvent = null;
+                _notifyIcon.Text = $"PinProxy · 代理运行中 · 已选 {_config.SelectedProcessNames.Count} 项";
+            }
+            else if (Environment.TickCount64 - _startTicks >= 15_000 && StopBackend())
+            {
+                AppendError("WinDivert backend did not signal readiness within 15 seconds.");
+                ShowError("代理启动超时，已停止后端。请检查驱动与后端日志。");
+            }
             return;
         }
 
@@ -326,6 +359,8 @@ internal sealed class TrayApplicationContext : ApplicationContext
         _backend = null;
         _stopEvent?.Dispose();
         _stopEvent = null;
+        _readyEvent?.Dispose();
+        _readyEvent = null;
         _job?.Dispose();
         _job = null;
         _notifyIcon.Text = "PinProxy";

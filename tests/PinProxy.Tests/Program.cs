@@ -16,6 +16,7 @@ var tests = new (string Name, Action Body)[]
     ("parses http endpoint", ParsesHttpEndpoint),
     ("round-trips bracketed proxy hosts", RoundTripsProxyHost),
     ("rejects invalid proxy endpoints", RejectsInvalidEndpoints),
+    ("detects local IPv4 proxy and reflection listener conflicts", ChecksPortConflicts),
     ("rejects unsupported proxy scheme", RejectsUnsupportedProxyScheme),
     ("rejects advertised but unimplemented proxy schemes", RejectsUnimplementedProxySchemes),
     ("normalizes process names", NormalizesProcessNames),
@@ -104,11 +105,25 @@ static void RejectsInvalidEndpoints()
     foreach (var endpoint in new[]
     {
         "", "http://host", "http://host:", "http://host:80/path", "host:1080#fragment",
-        "host:80?query", "host:0", "host:65536", "host:123abc", "user:password@host:1080", "host:\n1080"
+        "host:80?query", "host:0", "host:65536", "host:123abc", "user:password@host:1080", "host:\n1080",
+        "0.0.0.0:1080", "255.255.255.255:1080", "http://[::]:80", "http://[::ffff:0.0.0.0]:80"
     })
     {
         Assert.False(ProxyEndpoint.TryParse(endpoint, "socks5", out _, out _), endpoint);
     }
+}
+
+static void ChecksPortConflicts()
+{
+    foreach (var host in new[] { "LOCALHOST", "localhost.", "127.0.0.1", "127.0.0.2", "[::ffff:127.0.0.1]" })
+    {
+        Assert.True(ProxyEndpoint.TryParse($"{host}:34010", "socks5", out var endpoint, out var error), error);
+        Assert.True(endpoint!.ConflictsWithReflectionPort(34010), host);
+        Assert.False(endpoint.ConflictsWithReflectionPort(34011));
+    }
+
+    Assert.False(new ProxyEndpoint("http", "::1", 34010).ConflictsWithReflectionPort(34010));
+    Assert.False(new ProxyEndpoint("http", "203.0.113.10", 34010).ConflictsWithReflectionPort(34010));
 }
 
 static void RejectsUnsupportedProxyScheme()

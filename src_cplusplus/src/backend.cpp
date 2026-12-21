@@ -14,6 +14,7 @@ using namespace pinproxy;
 constexpr int kLayerNetwork = 0;
 constexpr int kWinDivertShutdownRecv = 0x1;
 constexpr size_t kMtuMax = 40 + 0xFFFF;
+constexpr size_t kMaxWorkers = 512;
 
 std::wstring format_win32_error_with_code(DWORD error) {
     return format_win32_error(error) + L" (" + std::to_wstring(error) + L")";
@@ -69,18 +70,20 @@ struct WinDivertApi {
         }
     }
 
-    bool load(const std::filesystem::path& directory, std::wstring& error) {
-        auto dll_path = directory / L"WinDivert.dll";
-        auto sys_path = directory / L"WinDivert64.sys";
-        if (!std::filesystem::exists(dll_path)) {
-            error = L"WinDivert.dll was not found in " + directory.wstring();
-            return false;
+    static bool check_files(const std::filesystem::path& directory, std::wstring& error) {
+        for (const auto* file : {L"WinDivert.dll", L"WinDivert64.sys"}) {
+            std::error_code ec;
+            if (!std::filesystem::is_regular_file(directory / file, ec)) {
+                error = L"Missing or inaccessible file: " + (directory / file).wstring();
+                return false;
+            }
         }
-        if (!std::filesystem::exists(sys_path)) {
-            error = L"WinDivert64.sys was not found in " + directory.wstring();
-            return false;
-        }
+        return true;
+    }
 
+    bool load(const std::filesystem::path& directory, std::wstring& error) {
+        if (!check_files(directory, error)) return false;
+        auto dll_path = directory / L"WinDivert.dll";
         module = LoadLibraryExW(dll_path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!module) {
             error = L"Failed to load WinDivert.dll: " + format_win32_error(GetLastError());
@@ -183,36 +186,6 @@ SOCKET connect_tcp(const std::wstring& host, uint16_t port, Log& log, std::stop_
     return socket;
 }
 
-struct ProxyHandshake {
-    SOCKET socket;
-    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-
-    bool write(const uint8_t* data, int length) {
-        for (int offset = 0; offset < length;) {
-            int sent = send(socket, reinterpret_cast<const char*>(data + offset), length - offset, 0);
-            if (sent <= 0) {
-                return false;
-            }
-            offset += sent;
-        }
-        return true;
-    }
-
-    bool read(uint8_t* data, int length) {
-        for (int offset = 0; offset < length;) {
-            if (std::chrono::steady_clock::now() >= deadline) {
-                return false;
-            }
-            int count = recv(socket, reinterpret_cast<char*>(data + offset), length - offset, 0);
-            if (count <= 0) {
-                return false;
-            }
-            offset += count;
-        }
-        return true;
-    }
-};
-
 struct SocketGuard {
     SOCKET socket = INVALID_SOCKET;
 
@@ -238,6 +211,7 @@ public:
         : settings_(std::move(settings)), flow_map_(flow_map), log_(log) {}
 
     bool start() {
+        workers_.reserve(kMaxWorkers);
         listener_ = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
         if (listener_ == INVALID_SOCKET) {
             return false;
@@ -252,8 +226,10 @@ public:
                 reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) != 0 ||
             bind(listener_, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0 ||
             listen(listener_, SOMAXCONN) != 0) {
+            auto error = WSAGetLastError();
             closesocket(listener_);
             listener_ = INVALID_SOCKET;
+            WSASetLastError(error);
             return false;
         }
 
@@ -306,20 +282,37 @@ private:
             std::erase_if(workers_, [](auto& task) {
                 return task.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
             });
+            if (workers_.size() >= kMaxWorkers) {
+                closesocket(client);
+                log_.warn(L"relay connection limit reached; closing new connection");
+                continue;
+            }
             try {
                 workers_.emplace_back(std::async(std::launch::async, [this, client, mapping] {
-                    handle_client(client, *mapping, stop_.get_token());
+                    try {
+                        handle_client(client, *mapping);
+                    } catch (const std::exception& ex) {
+                        log_.warn(L"relay worker failed: " + widen_utf8(ex.what()));
+                    }
                 }));
-            } catch (const std::system_error&) {
+            } catch (const std::exception&) {
                 closesocket(client);
                 log_.warn(L"failed to start relay worker");
             }
         }
     }
 
-    void handle_client(SOCKET client, const FlowMapping& mapping, std::stop_token stop) {
+    void handle_client(SOCKET client, const FlowMapping& mapping) {
         SocketGuard close_client(client);
-        std::stop_callback stop_client(stop, [client] { shutdown(client, SD_BOTH); });
+        // End just this relay when its tuple is reused. Forward a global stop to the same token.
+        auto lifetime = mapping.lifetime;
+        std::stop_callback global_stop(stop_.get_token(), [&] { lifetime.request_stop(); });
+        auto stop = lifetime.get_token();
+        std::stop_callback stop_client(stop, [client] {
+            // Abort retired sockets instead of retransmitting FIN after the mapping is gone.
+            linger reset{1, 0};
+            setsockopt(client, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&reset), sizeof(reset));
+        });
         if (stop.stop_requested()) {
             return;
         }
@@ -370,14 +363,18 @@ public:
     int run() {
         RelayServer relay(settings_, flow_map_, log_);
         if (!relay.start()) {
-            log_.error(L"failed to start local reflection listener");
+            auto error = WSAGetLastError();
+            log_.error(L"failed to start local reflection listener on port " +
+                std::to_wstring(settings_.reflection_port) + L": " + format_win32_error_with_code(error));
             return 20;
         }
 
+        const char* filter = capture_filter(settings_.test_net);
         DWORD open_error = 0;
         HANDLE handle = INVALID_HANDLE_VALUE;
         for (int attempt = 1; attempt <= 8; ++attempt) {
-            handle = api_.open("outbound and ip and tcp and !loopback", kLayerNetwork, 123, 0);
+            if (stop_event_ && WaitForSingleObject(stop_event_, 0) == WAIT_OBJECT_0) return 0;
+            handle = api_.open(filter, kLayerNetwork, 123, 0);
             if (handle != INVALID_HANDLE_VALUE) {
                 break;
             }
@@ -405,28 +402,42 @@ public:
             api_.close(reinterpret_cast<HANDLE>(h));
         });
 
-        log_.info(L"WinDivert opened with filter: outbound and ip and tcp and !loopback");
+        log_.info(L"WinDivert opened with filter: " + widen_utf8(filter));
+        std::vector<uint8_t> packet(kMtuMax);
         std::atomic_bool stopping = false;
-        std::thread stop_thread;
+        // If the receive loop exits on a driver error, do not block on an unsignaled tray event.
+        std::jthread stop_thread;
         if (stop_event_) {
-            stop_thread = std::thread([this, handle, &stopping, &relay] {
-                auto wait = WaitForSingleObject(stop_event_, INFINITE);
-                if (wait == WAIT_OBJECT_0) {
+            stop_thread = std::jthread([this, handle, &stopping, &relay](std::stop_token cancel) {
+                while (!cancel.stop_requested()) {
+                    auto wait = WaitForSingleObject(stop_event_, 100);
+                    if (wait == WAIT_TIMEOUT) continue;
+                    if (wait != WAIT_OBJECT_0) {
+                        log_.warn(L"stop event wait failed: " + format_win32_error(GetLastError()));
+                    }
                     stopping = true;
                     // The reflected sockets' final packets still need reverse translation.
                     relay.stop();
-                    log_.info(L"stop event signaled; shutting down WinDivert handle");
+                    log_.info(L"stopping relay; shutting down WinDivert handle");
                     // Keep sends available to reinject packets already received or queued.
                     if (!api_.shutdown(handle, kWinDivertShutdownRecv)) {
                         log_.warn(L"WinDivertShutdown failed during stop: " + format_win32_error(GetLastError()));
                     }
-                } else {
-                    log_.warn(L"stop event wait failed: " + format_win32_error(GetLastError()));
+                    return;
                 }
             });
         }
 
-        std::vector<uint8_t> packet(kMtuMax);
+        if (!settings_.ready_event_name.empty()) {
+            HANDLE ready = OpenEventW(EVENT_MODIFY_STATE, FALSE, settings_.ready_event_name.c_str());
+            bool signaled = ready && SetEvent(ready);
+            DWORD error = signaled ? 0 : GetLastError();
+            if (ready) CloseHandle(ready);
+            if (!signaled) {
+                log_.error(L"failed to signal ready event: " + format_win32_error_with_code(error));
+                return 12;
+            }
+        }
         auto last_sweep = std::chrono::steady_clock::now();
 
         while (true) {
@@ -437,8 +448,8 @@ public:
                     log_.info(L"WinDivertRecv stopped after shutdown request");
                     break;
                 }
-                log_.warn(L"WinDivertRecv failed: " + format_win32_error(GetLastError()));
-                continue;
+                log_.error(L"WinDivertRecv failed: " + format_win32_error_with_code(GetLastError()));
+                return 11;
             }
 
             auto parsed = Ipv4TcpPacket::parse(packet.data(), length);
@@ -503,13 +514,15 @@ struct Options {
     std::filesystem::path log_path;
     std::filesystem::path windivert_dir;
     std::wstring stop_event_name;
+    std::wstring ready_event_name;
+    bool test_net = false;
     bool dry_run = false;
     bool help = false;
     std::vector<std::wstring> errors;
 };
 
 std::optional<std::wstring> read_value(const wchar_t* name, int& i, int argc, wchar_t** argv, std::vector<std::wstring>& errors) {
-    if (i + 1 >= argc || std::wstring_view(argv[i + 1]).starts_with(L"--")) {
+    if (i + 1 >= argc || !*argv[i + 1] || std::wstring_view(argv[i + 1]).starts_with(L"--")) {
         errors.push_back(L"Missing value for " + std::wstring(name));
         return std::nullopt;
     }
@@ -524,6 +537,8 @@ Options parse_options(int argc, wchar_t** argv) {
             options.help = true;
         } else if (arg == L"--dry-run") {
             options.dry_run = true;
+        } else if (arg == L"--test-net") {
+            options.test_net = true;
         } else if (arg == L"--proxy") {
             if (auto value = read_value(L"--proxy", i, argc, argv, options.errors)) options.proxy = *value;
         } else if (arg == L"--processes") {
@@ -542,6 +557,8 @@ Options parse_options(int argc, wchar_t** argv) {
             if (auto value = read_value(L"--windivert-dir", i, argc, argv, options.errors)) options.windivert_dir = *value;
         } else if (arg == L"--stop-event") {
             if (auto value = read_value(L"--stop-event", i, argc, argv, options.errors)) options.stop_event_name = *value;
+        } else if (arg == L"--ready-event") {
+            if (auto value = read_value(L"--ready-event", i, argc, argv, options.errors)) options.ready_event_name = *value;
         } else {
             options.errors.push_back(L"Unknown option: " + arg);
         }
@@ -562,6 +579,8 @@ Options:
   --log <path>             Log file path.
   --windivert-dir <dir>    Directory containing WinDivert.dll and WinDivert64.sys.
   --stop-event <name>      Named event signaled by the tray for graceful shutdown.
+  --ready-event <name>     Named event signaled after the listener and driver open.
+  --test-net               Test only. Restrict interception to destination 203.0.113.7.
   --dry-run                Print configuration without opening WinDivert.
   -h, --help               Show help.
 
@@ -572,7 +591,7 @@ Scope:
 
 } // namespace
 
-int wmain(int argc, wchar_t** argv) {
+int wmain(int argc, wchar_t** argv) try {
     // Keep non-ASCII process names readable in redirected CLI output.
     for (FILE* stream : {stdout, stderr}) {
         const int fd = _fileno(stream);
@@ -600,6 +619,14 @@ int wmain(int argc, wchar_t** argv) {
         fwprintf(stderr, L"error: %ls\n", proxy_error.c_str());
         return 2;
     }
+    if (conflicts_with_listener(proxy, options.proxy_port)) {
+        fwprintf(stderr, L"error: Local upstream and reflection ports must be different.\n");
+        return 2;
+    }
+    if (!options.stop_event_name.empty() && options.stop_event_name == options.ready_event_name) {
+        fwprintf(stderr, L"error: Stop and ready events must be different.\n");
+        return 2;
+    }
 
     std::set<std::wstring> process_list;
     std::wstring process_error;
@@ -623,19 +650,32 @@ int wmain(int argc, wchar_t** argv) {
     }
     settings.windivert_dir = options.windivert_dir.empty() ? module_directory() : std::filesystem::absolute(options.windivert_dir);
     settings.stop_event_name = options.stop_event_name;
+    settings.ready_event_name = options.ready_event_name;
+    settings.test_net = options.test_net;
     settings.dry_run = options.dry_run;
 
     Log log(settings.log_path);
     if (settings.dry_run) {
+        std::wstring error;
+        if (!options.windivert_dir.empty() && !WinDivertApi::check_files(settings.windivert_dir, error)) {
+            fwprintf(stderr, L"error: %ls\n", error.c_str());
+            return 10;
+        }
         fwprintf(stdout, L"PinProxy native WinDivert backend plan\n");
+        fwprintf(stdout, L"Filter: %ls\n", widen_utf8(capture_filter(settings.test_net)).c_str());
         fwprintf(stdout, L"Proxy: %ls\n", proxy_to_string(settings.proxy).c_str());
         fwprintf(stdout, L"Local reflection port: %u\n", settings.reflection_port);
         fwprintf(stdout, L"Processes: %ls\n", join_process_names(process_list).c_str());
         fwprintf(stdout, L"WinDivert dir: %ls\n", settings.windivert_dir.wstring().c_str());
         fwprintf(stdout, L"Stop event: %ls\n", settings.stop_event_name.empty() ? L"(none)" : settings.stop_event_name.c_str());
+        fwprintf(stdout, L"Ready event: %ls\n", settings.ready_event_name.empty() ? L"(none)" : settings.ready_event_name.c_str());
         return 0;
     }
 
+    if (!is_administrator()) {
+        log.error(L"PinProxy requires Administrator privileges.");
+        return 5;
+    }
     log.info(L"starting PinProxy native WinDivert backend");
     log.info(L"proxy=" + proxy_to_string(settings.proxy));
     log.info(L"reflectionPort=" + std::to_wstring(settings.reflection_port));
@@ -668,4 +708,7 @@ int wmain(int argc, wchar_t** argv) {
 
     Redirector redirector(settings, log, api, stop_event);
     return redirector.run();
+} catch (const std::exception& ex) {
+    fwprintf(stderr, L"PinProxy backend failure: %hs\n", ex.what());
+    return 13;
 }

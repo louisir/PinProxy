@@ -69,13 +69,17 @@ std::optional<ProcessOwner> build_owner(DWORD pid, Log& log) {
 } // namespace
 
 std::optional<ProcessOwner> find_owner(const FlowTuple& tuple, Log& log) {
-    DWORD size = 0;
+    // Keep a per-thread buffer so the common case needs just one table read per SYN.
+    thread_local std::vector<uint8_t> buffer(32 * 1024);
+    DWORD size = static_cast<DWORD>(buffer.size());
     DWORD result = ERROR_INSUFFICIENT_BUFFER;
-    std::vector<uint8_t> buffer;
     // Other processes may open sockets between the size query and the actual read.
     for (int attempt = 0; result == ERROR_INSUFFICIENT_BUFFER && attempt < 4; ++attempt) {
-        buffer.resize(size);
-        result = GetExtendedTcpTable(buffer.empty() ? nullptr : buffer.data(), &size,
+        if (size > buffer.size()) {
+            buffer.resize(static_cast<size_t>(size) + 4096);
+            size = static_cast<DWORD>(buffer.size());
+        }
+        result = GetExtendedTcpTable(buffer.data(), &size,
             FALSE, AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
     }
     if (result != NO_ERROR || buffer.empty()) {
@@ -96,6 +100,33 @@ std::optional<ProcessOwner> find_owner(const FlowTuple& tuple, Log& log) {
     }
 
     return std::nullopt;
+}
+
+bool ProxyHandshake::write(const uint8_t* data, int length) {
+    for (int offset = 0; offset < length;) {
+        int sent = send(socket, reinterpret_cast<const char*>(data + offset), length - offset, 0);
+        if (sent <= 0) return false;
+        offset += sent;
+    }
+    return true;
+}
+
+bool ProxyHandshake::read(uint8_t* data, int length) {
+    for (int offset = 0; offset < length;) {
+        // A trickling proxy must not restart the timeout with every byte.
+        using namespace std::chrono;
+        auto us = duration_cast<microseconds>(deadline - steady_clock::now()).count();
+        if (us <= 0) return false;
+        timeval remaining{static_cast<long>(us / 1000000), static_cast<long>(us % 1000000)};
+        fd_set reads;
+        FD_ZERO(&reads);
+        FD_SET(socket, &reads);
+        if (select(0, &reads, nullptr, nullptr, &remaining) <= 0) return false;
+        int count = recv(socket, reinterpret_cast<char*>(data + offset), length - offset, 0);
+        if (count <= 0) return false;
+        offset += count;
+    }
+    return true;
 }
 
 // Keep separate queues so backpressure in one direction cannot stall the other.

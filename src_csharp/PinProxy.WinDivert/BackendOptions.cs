@@ -16,6 +16,8 @@ internal sealed class BackendOptions
 
     public string? StopEvent { get; private set; }
 
+    public string? ReadyEvent { get; private set; }
+
     public bool DryRun { get; private set; }
 
     public bool Help { get; private set; }
@@ -65,6 +67,9 @@ internal sealed class BackendOptions
                 case "--stop-event":
                     options.StopEvent = ReadValue(name, inlineValue, args, ref index, options.Errors);
                     break;
+                case "--ready-event":
+                    options.ReadyEvent = ReadValue(name, inlineValue, args, ref index, options.Errors);
+                    break;
                 case "--dry-run":
                     options.DryRun = true;
                     break;
@@ -94,10 +99,12 @@ internal sealed class BackendOptions
     {
         if (inlineValue is not null)
         {
+            if (string.IsNullOrWhiteSpace(inlineValue)) errors.Add($"Missing value for {optionName}");
             return inlineValue;
         }
 
-        if (index >= args.Length || args[index].StartsWith("--", StringComparison.Ordinal) || args[index] == "-h")
+        if (index >= args.Length || string.IsNullOrWhiteSpace(args[index]) ||
+            args[index].StartsWith("--", StringComparison.Ordinal) || args[index] == "-h")
         {
             errors.Add($"Missing value for {optionName}");
             return null;

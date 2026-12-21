@@ -50,8 +50,10 @@ void test_draft() {
 }
 
 void test_config() {
-    auto path = std::filesystem::temp_directory_path() /
-        (L"PinProxy-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()) + L".ini");
+    auto dir = std::filesystem::temp_directory_path() /
+        (L"PinProxy-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    check(std::filesystem::create_directory(dir), "create test directory");
+    auto path = dir / L"native-tray-config.ini";
     auto config = load_tray_config(path);
     check(config.selected_processes.empty() && !config.auto_start_backend, "clean initial state");
     config.selected_processes = {L"App 1.exe", L"编辑器.exe"};
@@ -63,6 +65,68 @@ void test_config() {
         loaded.selected_processes == config.selected_processes, "restore multi-select");
     config.selected_processes.clear();
     check(save_tray_config(config, path) && load_tray_config(path).selected_processes.empty(), "persist clear");
+    std::wstring warning;
+    const std::string valid = "configVersion=1\r\nproxy=http://localhost:8080\r\nautoStartBackend=1\r\n"
+        "reflectionPort=34010\r\nprocesses=one.exe;Two.exe\r\n";
+    std::ofstream(path, std::ios::binary) << "\xef\xbb\xbf" << valid;
+    loaded = load_tray_config(path, &warning);
+    check(warning.empty() && loaded.auto_start_backend && loaded.selected_processes.size() == 2,
+        "UTF-8 BOM and CRLF accepted");
+    for (const auto& bad : {valid.substr(valid.find("proxy=")), valid.substr(0, valid.find("processes=")),
+            valid + "PrOxY=bad\n", valid + "broken", valid + "\xff", valid + '\0', std::string(300000, 'x')}) {
+        std::ofstream(path, std::ios::binary) << bad;
+        loaded = load_tray_config(path, &warning);
+        check(!warning.empty() && !loaded.auto_start_backend && loaded.selected_processes.empty(),
+            "damaged config must not activate");
+        check(std::filesystem::file_size(path) == bad.size(), "do not overwrite damaged file on load");
+    }
+    auto invalid = config;
+    invalid.reflection_port = 8080;
+    check(!save_tray_config(invalid, path), "reject conflicting port");
+    invalid = config;
+    invalid.selected_processes = {L"test.exe\nproxy=bad"};
+    check(!save_tray_config(invalid, path), "no injected config keys");
+    check(save_tray_config(config, path, true), "recover broken file");
+    bool found_backup = false;
+    for (const auto& entry : std::filesystem::directory_iterator(path.parent_path())) {
+        if (entry.path().filename().wstring().starts_with(path.filename().wstring() + L".") &&
+            entry.path().extension() == L".bak") {
+            check(entry.file_size() == 300000, "backup retains original bytes");
+            found_backup = true;
+            std::filesystem::remove(entry.path());
+        }
+    }
+    check(found_backup, "original backed up on recovery");
+    std::filesystem::remove(path);
+    std::filesystem::remove(dir);
+}
+
+void test_log() {
+    auto path = std::filesystem::temp_directory_path() /
+        (L"PinProxy-log-" + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+    auto previous = path;
+    previous += L".1";
+    auto original = path;
+    original += L".original";
+    std::ofstream(path, std::ios::binary) << "first";
+    Log log(path);
+    log.info(L"a\r\nb");
+    std::string line;
+    std::getline(std::ifstream(path, std::ios::binary), line);
+    check(line.starts_with("first") && line.ends_with("a  b"), "append records and escape line breaks");
+    std::filesystem::resize_file(path, 5 * 1024 * 1024);
+    log.warn(L"second");
+    check(std::filesystem::file_size(previous) == 5 * 1024 * 1024 &&
+        std::filesystem::file_size(path) < 1024, "rotate before overflow");
+    std::error_code ec;
+    std::filesystem::create_hard_link(path, original, ec);
+    if (!ec) {
+        auto size = std::filesystem::file_size(original);
+        log.info(L"ignore");
+        check(std::filesystem::file_size(original) == size, "ignore hard-linked log file");
+        std::filesystem::remove(original);
+    }
+    std::filesystem::remove(previous);
     std::filesystem::remove(path);
 }
 
@@ -74,9 +138,16 @@ void test_endpoint() {
     check(parse_proxy_endpoint(L"HTTP://[::1]:8000", endpoint, error) &&
         proxy_to_string(endpoint) == L"http://[::1]:8000", "IPv6 proxy round-trip");
     for (auto bad : {L"", L"bad:0", L"localhost:65536", L"localhost:8x", L"bad:80/", L"bad\":80",
-            L"http://foo@host:80", L"socks5://a/b:1080", L"https://localhost:443", L"[oops]:80"}) {
+            L"http://foo@host:80", L"socks5://a/b:1080", L"https://localhost:443", L"[oops]:80",
+            L"127.0.0.999:80", L"foo..bar:80", L"localhost&foo:443", L"bad;host:80"}) {
         check(!parse_proxy_endpoint(bad, endpoint, error), "invalid endpoint");
     }
+    check(parse_proxy_endpoint(L"LocalHost.:8080", endpoint, error) && conflicts_with_listener(endpoint, 8080),
+        "localhost port conflict");
+    check(parse_proxy_endpoint(L"127.0.0.2:8080", endpoint, error) && conflicts_with_listener(endpoint, 8080) &&
+        !conflicts_with_listener(endpoint, 8081), "loopback port conflict");
+    check(parse_proxy_endpoint(L"http://proxy.example.com:8080", endpoint, error) &&
+        !conflicts_with_listener(endpoint, 8080), "remote port can match local port");
 }
 
 } // namespace
@@ -86,6 +157,7 @@ int main() {
         test_process_names();
         test_draft();
         test_config();
+        test_log();
         test_endpoint();
         std::cout << "Process names, selection, persistence and proxy endpoint passed.\n";
     } catch (const std::exception& error) {

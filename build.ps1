@@ -128,6 +128,8 @@ function New-PortablePackage {
         Remove-Item -Force
 
     Copy-IfExists -Source (Join-Path $repoRoot "README.md") -Destination $OutputDirectory
+    Copy-IfExists -Source (Join-Path $repoRoot "RELEASE.md") -Destination $OutputDirectory
+    Copy-IfExists -Source (Join-Path $repoRoot "tools/windivert/LICENSE.txt") -Destination (Join-Path $OutputDirectory "WINDIVERT-LICENSE.txt")
     Copy-IfExists -Source (Join-Path $repoRoot "SECURITY-DESIGN.md") -Destination $OutputDirectory
     Copy-IfExists -Source (Join-Path $repoRoot "tools/windivert/README.md") -Destination (Join-Path $OutputDirectory "WINDIVERT-RUNTIME.txt")
 

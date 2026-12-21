@@ -1,0 +1,37 @@
+name: Verify PinProxy on Windows
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify and extract the pinned WinDivert runtime
+        run: .\tools\windivert\fetch-windivert.ps1
+      - name: Build Windows x64 and run native tests
+        run: |
+          .\build-cplusplus.ps1 -ReleasePackage -BuildDir artifacts/cplusplus/windows-ci
+          cmake --build artifacts/cplusplus/windows-ci --config Release --target PinProxy.TestClient
+      - name: Verify distribution and CLI from a clean extraction
+        run: |
+          $zip = Get-Item 'artifacts/packages/PinProxy-v*-win-x64.zip'
+          python -X utf8 tests/windows/verify_package.py $zip.FullName 'artifacts/verify/应用 目录' --commit $env:GITHUB_SHA
+      - name: Exercise the driver and both upstream protocols on a single TEST-NET address
+        run: |
+          python -B -X utf8 tests/windows/driver_test.py 'artifacts/verify/应用 目录' artifacts/cplusplus/windows-ci/Release/PinProxy.TestClient.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PinProxy-win-x64
+          path: artifacts/packages/PinProxy-v*-win-x64.zip*
+          if-no-files-found: error
+          retention-days: 3

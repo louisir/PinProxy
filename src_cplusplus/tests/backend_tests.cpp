@@ -42,6 +42,11 @@ struct Packet {
 };
 
 void packet_validation() {
+    check(std::string_view(capture_filter(false)) == "outbound and ip and tcp and !loopback",
+        "normal filter is unchanged");
+    check(std::string_view(capture_filter(true)) ==
+        "outbound and ip and tcp and !loopback and ip.DstAddr == 203.0.113.7",
+        "isolated test filter matches one destination only");
     Packet p(first);
     check(p.parse() && p.parse()->tuple() == first, "IPv4 TCP parse");
     p.bytes[32] = 0x40;
@@ -83,6 +88,7 @@ void process_routing() {
     check(route(direct, ProcessOwner{a.pid, L"First.exe.exe"}) == Route::direct, "exact basename required");
     check(route(direct, ProcessOwner{a.pid, L"PinProxy.exe"}) == Route::direct, "tray always excluded");
     check(route(direct, ProcessOwner{GetCurrentProcessId(), a.name}) == Route::direct, "backend PID always excluded");
+    check(route(direct, ProcessOwner{4, a.name}) == Route::direct, "system PID always excluded");
 
     Packet one(first);
     check(route(one, a) == Route::reflected && one.packet.destination_port() == settings.reflection_port,
@@ -125,6 +131,7 @@ void process_routing() {
     Packet replacement(first, 0x02, 12345);
     check(route(replacement, b) == Route::reflected && replacement.reverse() != one_reply,
         "reused tuple assigned a fresh reflected port");
+    check(active->lifetime.stop_requested(), "retired connection cancels its worker");
     Packet reused(first);
     check(route(reused, c) == Route::direct, "reused tuple checked against current owner");
     Packet following(first, 0x10);
@@ -145,6 +152,27 @@ void process_routing() {
     same_port.destination_port = settings.reflection_port;
     Packet remote(same_port);
     check(route(remote, a) == Route::reflected, "remote port equal to local listener remains eligible");
+}
+
+void many_flows() {
+    FlowMap map;
+    Settings settings;
+    settings.selected_processes = {L"one.exe", L"two.exe"};
+    std::set<uint16_t> reflected;
+    for (int i = 0; i != 256; ++i) {
+        FlowTuple t{first.source_address, 65530, first.destination_address, static_cast<uint16_t>(1000 + i)};
+        ProcessOwner owner{GetCurrentProcessId() + 1 + (i % 2), i % 2 ? L"one.exe" : L"two.exe"};
+        Packet client(t);
+        auto resolve = [&](auto) { return std::optional{owner}; };
+        check(map.route(client.packet, settings, resolve) == Route::reflected, "concurrent forward mapping");
+        auto reply = client.reverse();
+        check(reply.destination_port && reflected.insert(reply.destination_port).second, "port wrap stays unique");
+        auto mapping = map.claim(reply);
+        check(mapping && mapping->owner.pid == owner.pid && mapping->original == t, "correct mapping owner");
+        Packet response(reply, 0x12);
+        check(map.route(response.packet, settings, resolve) == Route::reflected && response.reverse() == t,
+            "concurrent response reaches original tuple");
+    }
 }
 
 struct SimulatedProxy {
@@ -177,6 +205,10 @@ void proxy_protocols() {
     check(!connect_socks5(denied, mapping, log), "SOCKS auth rejected");
     SimulatedProxy truncated{{5, 0, 5, 0, 0, 1, 0}};
     check(!connect_socks5(truncated, mapping, log), "SOCKS truncated address");
+    SimulatedProxy zero_length{{5, 0, 5, 0, 0, 3, 0, 0, 80}};
+    check(!connect_socks5(zero_length, mapping, log), "SOCKS empty domain rejected");
+    SimulatedProxy bad_reserved{{5, 0, 5, 0, 1, 1, 127, 0, 0, 1, 0, 80}};
+    check(!connect_socks5(bad_reserved, mapping, log), "SOCKS reserved field rejected");
     std::string ok = "HTTP/1.1 200 Connection established\r\n\r\ndata";
     SimulatedProxy http{{ok.begin(), ok.end()}};
     check(connect_http(http, mapping, log) && http.offset == ok.size() - 4, "HTTP CONNECT keeps payload");
@@ -195,6 +227,7 @@ int main() {
         pinproxy::WinsockRuntime winsock;
         packet_validation();
         process_routing();
+        many_flows();
         proxy_protocols();
         std::printf("PinProxy backend: %d checks passed\n", checks);
         return 0;

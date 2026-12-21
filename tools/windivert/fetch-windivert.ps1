@@ -1,12 +1,23 @@
 param(
     [string]$Version = "2.2.2",
     [string]$Variant = "A",
-    [string]$OutputDir
+    [string]$OutputDir,
+    [ValidatePattern('^[0-9a-fA-F]{64}$')]
+    [string]$ArchiveSHA256
 )
 
 $ErrorActionPreference = "Stop"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$lock = Import-PowerShellDataFile (Join-Path $scriptDir "runtime.psd1")
+if ($Version -eq $lock.Version -and $Variant -eq $lock.Variant) {
+    $ArchiveSHA256 = $lock.ArchiveSHA256
+} elseif (!$ArchiveSHA256) {
+    throw "Supply the verified -ArchiveSHA256 for a non-default WinDivert archive."
+}
+if ($Version -notmatch '^[0-9]+(\.[0-9]+){2}$' -or $Variant -notmatch '^[A-Z]$') {
+    throw "Invalid WinDivert version or variant."
+}
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
     $OutputDir = Join-Path $scriptDir "runtime"
 }
@@ -29,6 +40,9 @@ try {
     Invoke-WebRequest -Uri $url -OutFile $archivePath
 
     $archiveHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash
+    if ($archiveHash -ne $ArchiveSHA256) {
+        throw "Unexpected WinDivert archive hash: $archiveHash"
+    }
     Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
 
     $dll = Get-ChildItem -Path $extractDir -Recurse -Filter WinDivert.dll |

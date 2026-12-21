@@ -1,4 +1,5 @@
 #include "transport.hpp"
+#include "upstream.hpp"
 
 #include <array>
 #include <future>
@@ -139,6 +140,50 @@ void test_half_close() {
         "relay must preserve reverse data after request EOF");
     std::cout << "Loopback relay preserved 65537 request and 98305 response bytes across half-close.\n";
 }
+
+void test_handshake(bool socks) {
+    Socket server, client;
+    auto address = listen_local(server.fd);
+    dial(client.fd, address);
+    Socket proxy(accept(server.fd, nullptr, nullptr));
+    FlowMapping mapping{{0xc0000201, 55000, 0xcb007107, 443}};
+    Log log;
+    auto responder = std::async(std::launch::async, [&] {
+        ProxyHandshake peer{proxy.fd};
+        if (socks) {
+            std::array<uint8_t, 3> hello{};
+            check(peer.read(hello.data(), 3) && hello == std::array<uint8_t, 3>{5, 1, 0}, "SOCKS greeting");
+            uint8_t auth[]{5, 0};
+            check(peer.write(auth, 2), "SOCKS authentication");
+            std::array<uint8_t, 10> request{};
+            check(peer.read(request.data(), 10) && request ==
+                std::array<uint8_t, 10>{5, 1, 0, 1, 203, 0, 113, 7, 1, 187}, "SOCKS request");
+            uint8_t response[]{5, 0, 0, 1, 127, 0, 0, 1, 0, 80, 0xac};
+            return peer.write(response, sizeof(response));
+        }
+        std::string request;
+        uint8_t ch;
+        while (request.size() < 512 && !request.ends_with("\r\n\r\n")) {
+            check(peer.read(&ch, 1), "HTTP request");
+            request += static_cast<char>(ch);
+        }
+        check(request.starts_with("CONNECT 203.0.113.7:443 HTTP/1.1\r\nHost: 203.0.113.7:443\r\n"),
+            "HTTP target");
+        std::string response = "HTTP/1.1 200 OK\r\n\r\n\xac";
+        return peer.write(reinterpret_cast<const uint8_t*>(response.data()), static_cast<int>(response.size()));
+    });
+    ProxyHandshake connection{client.fd};
+    check(socks ? connect_socks5(connection, mapping, log) : connect_http(connection, mapping, log),
+        "loopback proxy negotiation");
+    check(responder.get(), "send proxy response");
+    uint8_t byte{};
+    check(connection.read(&byte, 1) && byte == 0xac, "first forwarded byte");
+    auto start = std::chrono::steady_clock::now();
+    connection.deadline = start + std::chrono::milliseconds(30);
+    check(!connection.read(&byte, 1) && std::chrono::steady_clock::now() - start < std::chrono::seconds(1),
+        "read deadline on stalled proxy");
+    std::cout << (socks ? "SOCKS5" : "HTTP CONNECT") << " handshake, payload and timeout passed.\n";
+}
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -154,6 +199,8 @@ int wmain(int argc, wchar_t** argv) {
         }
         test_process_owners();
         test_half_close();
+        test_handshake(true);
+        test_handshake(false);
     } catch (const std::exception& ex) {
         std::cerr << ex.what() << '\n';
         return 1;
