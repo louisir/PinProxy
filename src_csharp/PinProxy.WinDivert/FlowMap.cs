@@ -1,15 +1,14 @@
 namespace PinProxy.WinDivert;
 
-// Reflection replaces the destination port with the listener port. Preserve a
-// unique peer port on that leg, even when two original tuples differ only by
-// destination port. Both indexes must change atomically with relay admission.
+// Every reflected flow uses the same loopback address pair. Allocate peer
+// ports across all original destinations, including retiring connections.
 internal sealed class FlowMap
 {
     private readonly object _gate = new();
     private readonly Dictionary<FlowTuple, FlowMapping> _originals = [];
     private readonly Dictionary<AcceptedKey, FlowMapping> _peers = [];
 
-    public FlowMapping? Open(FlowTuple tuple, ProcessOwner owner, uint sequence)
+    public FlowMapping? Open(FlowTuple tuple, ProcessOwner owner, uint sequence, uint ifIdx, uint subIfIdx)
     {
         if (tuple.SourcePort == 0)
         {
@@ -32,10 +31,10 @@ internal sealed class FlowMap
             var port = tuple.SourcePort;
             do
             {
-                var key = new AcceptedKey(tuple.SourceAddress, tuple.DestinationAddress, port);
+                var key = new AcceptedKey(AcceptedKey.Listener, AcceptedKey.Peer, port);
                 if (!_peers.ContainsKey(key))
                 {
-                    var mapping = new FlowMapping(tuple, owner, sequence, port);
+                    var mapping = new FlowMapping(tuple, owner, sequence, port) { IfIdx = ifIdx, SubIfIdx = subIfIdx };
                     _originals.Add(tuple, mapping);
                     _peers.Add(key, mapping);
                     return mapping;
@@ -138,7 +137,11 @@ internal sealed class FlowMap
     }
 }
 
-internal readonly record struct AcceptedKey(uint LocalAddress, uint PeerAddress, ushort PeerPort);
+internal readonly record struct AcceptedKey(uint LocalAddress, uint PeerAddress, ushort PeerPort)
+{
+    public const uint Listener = 0x7F000001;
+    public const uint Peer = 0x7F000002;
+}
 
 internal sealed class FlowMapping(FlowTuple tuple, ProcessOwner owner, uint initialSequence, ushort peerPort)
 {
@@ -146,6 +149,8 @@ internal sealed class FlowMapping(FlowTuple tuple, ProcessOwner owner, uint init
     public ProcessOwner Owner { get; } = owner;
     public uint InitialSequence { get; } = initialSequence;
     public ushort PeerPort { get; } = peerPort;
+    public uint IfIdx { get; init; }
+    public uint SubIfIdx { get; init; }
     public uint ClientAddress => OriginalTuple.SourceAddress;
     public ushort ClientPort => OriginalTuple.SourcePort;
     public uint RemoteAddress => OriginalTuple.DestinationAddress;

@@ -15,8 +15,7 @@ public sealed record ProxyEndpoint(string Scheme, string Host, int Port)
 
     public bool IsHttpLike => Scheme == "http";
 
-    // The reflection listener binds all IPv4 interfaces. An IPv6-only proxy
-    // on ::1 can still share its numeric port.
+    // Reserve this port on IPv4 loopback only. An IPv6-only proxy can share it.
     public bool ConflictsWithReflectionPort(ushort port)
     {
         if (port != Port) return false;

@@ -30,7 +30,7 @@ Get-Content .\PinProxy-v1.0.0-win-x64.zip.sha256
 
 在干净的 Git 工作区运行 `.\build-cplusplus.ps1 -ReleasePackage`，将版本号和提交写入包内清单，校验 WinDivert 两个文件的固定哈希及驱动签名，生成版本化 ZIP 和 SHA-256。请保留已有发布文件，重复构建同一版本时先归档旧文件。
 
-仓库的 **Verify PinProxy on Windows** 是手动触发的验证工作流。它在临时 Windows 环境从源码构建，解压检查包内文件、图标、UAC 资源、命令行和提交，再使用受限测试模式运行 WinDivert。测试只处理发往 203.0.113.7 的连接，另一个低优先级过滤器接收直连对照流量，使测试包留在虚拟机内。测试上游只监听回环地址。工作流不会发布版本。
+仓库的 **Verify PinProxy on Windows** 是手动触发的验证工作流。它在临时 Windows 环境从源码构建，解压检查包内文件、图标、UAC 资源、命令行和提交。工作流先用模拟数据包检查生产和测试过滤规则，再使用受限测试模式运行 WinDivert。实际驱动只捕获发往 203.0.113.7 的测试连接和本机反射监听器的对应回复。另一个低优先级过滤器接收直连对照流量，使测试包留在虚拟机内。测试上游只监听回环地址。工作流不会发布版本。
 
 两个版本都应包含下列文件，C# 包还需要完整的 .NET 和 WindowsDesktop 运行库。
 
@@ -39,6 +39,7 @@ PinProxy.exe
 PinProxy.WinDivert.exe
 WinDivert.dll
 WinDivert64.sys
+WinDivert-runtime-manifest.txt
 README.md
 RELEASE.md
 SECURITY-DESIGN.md
@@ -52,7 +53,7 @@ PORTABLE-MANIFEST.txt
 3. 核对清单中的版本和提交，确保 SHA-256 校验文件对应同一 ZIP。
 4. 现场验证时，选两个程序，留第三个程序不选，启用代理后分别发起新的公网 IPv4 TCP 连接。对照代理端和后端日志核实两个选中程序的进程名、目标与连接成功记录，并验证第三个程序保持直连。再取消其中一个，清空名单、退出和重新启动各验证一次。
 
-原生 CTest 覆盖进程名单、数据包回放、代理握手和本机回环传输。C# 测试入口为 `dotnet run --project .\tests\PinProxy.Tests\PinProxy.Tests.csproj -c Release`。自动测试不打开托盘，不调用 WinDivert 驱动。实际驱动转发与托盘交互需单独验收。
+原生 CTest 覆盖进程名单、数据包回放、代理握手和本机回环传输。C# 测试入口为 `dotnet run --project .\tests\PinProxy.Tests\PinProxy.Tests.csproj -c Release`。这两组本地测试不打开托盘，也不加载驱动。GitHub 上的 Windows 集成测试单独加载驱动，使用独立的测试进程和回环代理。托盘交互与实际应用的公网访问仍需在目标环境验收。
 
 ## 配置与日志
 

@@ -49,7 +49,7 @@ void packet_validation() {
     settings.reflection_port = 32123;
     check(capture_filter(settings) ==
         "outbound and ip and tcp and ((!loopback and ip.DstAddr == 203.0.113.7) or "
-        "(loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr == 127.0.0.2 and tcp.SrcPort == 32123))",
+        "(loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr >= 127.0.0.2 and ip.DstAddr <= 127.0.0.254 and tcp.SrcPort == 32123))",
         "test filter restricted to one destination and local listener replies");
     Packet p(first);
     check(p.parse() && p.parse()->tuple() == first, "IPv4 TCP parse");
@@ -99,7 +99,8 @@ void process_routing() {
     check(route(one, a) == Route::reflected && one.packet.destination_port() == settings.reflection_port,
         "first selected process reflected");
     const auto one_reply = one.reverse();
-    check(one_reply.source_address == INADDR_LOOPBACK && one_reply.destination_address == INADDR_LOOPBACK + 1,
+    check(one_reply.source_address == INADDR_LOOPBACK && one_reply.destination_address >= INADDR_LOOPBACK + 1 &&
+        one_reply.destination_address <= INADDR_LOOPBACK + 253,
         "reflection stays on loopback");
     Packet answer(one_reply, 0x12);
     check(route(answer) == Route::reflected && answer.reverse() == first &&
@@ -169,15 +170,17 @@ void many_flows() {
     FlowMap map;
     Settings settings;
     settings.selected_processes = {L"one.exe", L"two.exe"};
-    std::set<uint16_t> reflected;
-    for (int i = 0; i != 256; ++i) {
-        FlowTuple t{first.source_address, 65530, first.destination_address, static_cast<uint16_t>(1000 + i)};
+    std::set<std::pair<uint32_t, uint16_t>> reflected;
+    for (uint32_t i = 0; i != 65536; ++i) {
+        FlowTuple t{first.source_address, 65530, first.destination_address + i / 60000,
+            static_cast<uint16_t>(1000 + i % 60000)};
         ProcessOwner owner{GetCurrentProcessId() + 1 + (i % 2), i % 2 ? L"one.exe" : L"two.exe"};
         Packet client(t);
         auto resolve = [&](auto) { return std::optional{owner}; };
         check(map.route(client.packet, settings, resolve) == Route::reflected, "concurrent forward mapping");
         auto reply = client.reverse();
-        check(reply.destination_port && reflected.insert(reply.destination_port).second, "port wrap stays unique");
+        check(reply.destination_port && reflected.emplace(reply.destination_address, reply.destination_port).second,
+            "peer remains unique when a single IP runs out of ports");
         auto mapping = map.claim(reply);
         check(mapping && mapping->owner.pid == owner.pid && mapping->original == t, "correct mapping owner");
         Packet response(reply, 0x12);

@@ -5,6 +5,7 @@ from ctypes import wintypes as w
 import hashlib
 from pathlib import Path
 import re
+import socket
 import struct
 import subprocess
 from zipfile import ZipFile
@@ -13,6 +14,33 @@ from zipfile import ZipFile
 def check(ok, message):
     if not ok:
         raise RuntimeError(message)
+
+
+def verify_filter(directory, plan, isolated):
+    # Evaluate the actual CLI filter on synthetic packets, without opening a
+    # capture handle. The VM integration test only uses the restricted filter.
+    dll = ct.CDLL(str(directory / "WinDivert.dll"))
+    evaluate = dll.WinDivertHelperEvalFilter
+    evaluate.argtypes = [ct.c_char_p, ct.c_void_p, w.UINT, ct.c_void_p]
+    expression = re.search(r"^Filter: (.+)$", plan, re.M).group(1).encode("ascii")
+
+    def matches(src, dst, sport, local=False, outbound=True):
+        address = bytearray(80)
+        struct.pack_into("<I", address, 8, (int(outbound) << 17) | (int(local) << 18))
+        packet = bytearray(40)
+        packet[0], packet[3], packet[8], packet[9] = 0x45, 40, 64, 6
+        packet[12:20] = socket.inet_aton(src) + socket.inet_aton(dst)
+        struct.pack_into("!HH", packet, 20, sport, 443)
+        packet[32], packet[33] = 0x50, 2
+        return bool(evaluate(expression, bytes(packet), len(packet), bytes(address)))
+
+    check(matches("10.1.2.3", "203.0.113.7", 52013), "test target omitted")
+    check(matches("10.1.2.3", "192.0.2.1", 52013) != isolated, "incorrect remote filter scope")
+    check(not matches("203.0.113.7", "10.1.2.3", 443, outbound=False), "inbound capture")
+    for peer in ["127.0.0.2", "127.0.0.254"]:
+        check(matches("127.0.0.1", peer, 34010, local=True), "missing listener replies")
+        check(not matches("127.0.0.1", peer, 34011, local=True), "other loopback port captured")
+    check(not matches("127.0.0.1", "127.0.0.1", 34010, local=True), "ordinary loopback captured")
 
 
 def verify_resources(executable, tray):
@@ -110,8 +138,11 @@ def verify(archive, destination, commit):
         run(2, "--dry-run", "--processes=one", flag, bad)
     run(10, "--dry-run", "--processes=one", "--windivert-dir", "missing")
     run(2, "--processes", "--dry-run")
+    verify_filter(destination, plan, False)
     plan = run(0, "--dry-run", "--test-net", "--processes=--Tool;two")
     check("ip.DstAddr == 203.0.113.7" in plan, "missing test restriction")
+    verify_filter(destination, plan, True)
+    print("PASS production and restricted driver filter evaluation")
     if not ct.windll.shell32.IsUserAnAdmin():
         run(5, "--test-net", "--processes=one")
     print("PASS CLI, selections, validation and missing driver checks")

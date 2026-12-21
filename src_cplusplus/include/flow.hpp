@@ -95,7 +95,7 @@ inline std::string capture_filter(const Settings& settings) {
     // only our listener's replies, leaving other loopback traffic alone.
     std::string remote = settings.test_net ? "(!loopback and ip.DstAddr == 203.0.113.7)" : "!loopback";
     return "outbound and ip and tcp and (" + remote +
-        " or (loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr == 127.0.0.2 and tcp.SrcPort == " +
+        " or (loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr >= 127.0.0.2 and ip.DstAddr <= 127.0.0.254 and tcp.SrcPort == " +
         std::to_string(settings.reflection_port) + "))";
 }
 
@@ -149,6 +149,25 @@ class FlowMap {
     std::unordered_map<FlowTuple, Entry, FlowTupleHash> by_original_;
     std::unordered_map<FlowTuple, FlowTuple, FlowTupleHash> by_reply_;
     std::unordered_map<FlowTuple, Retired, FlowTupleHash> retired_;
+    // Allocate distinct loopback peers in order. Repeated client port reuse must
+    // not cause a linear scan through minutes of recently closed connections.
+    static constexpr uint32_t ports_per_peer = 65535;
+    static constexpr uint32_t peer_count = 253;
+    uint32_t next_peer_ = (GetCurrentProcessId() % peer_count) * ports_per_peer;
+
+    std::optional<FlowTuple> allocate_reply(uint16_t listener) {
+        const auto start = next_peer_;
+        do {
+            const auto id = next_peer_;
+            next_peer_ = (id + 1) % (ports_per_peer * peer_count);
+            FlowTuple reply{INADDR_LOOPBACK, listener, INADDR_LOOPBACK + 1 + id / ports_per_peer,
+                static_cast<uint16_t>(1 + id % ports_per_peer)};
+            if (!retired_.contains(reply) && !by_reply_.contains(reply)) {
+                return reply;
+            }
+        } while (next_peer_ != start);
+        return {};
+    }
 
 public:
     // The accepted socket and packets from the listener have the same local/peer tuple.
@@ -242,21 +261,11 @@ public:
             }
 
             if (it == by_original_.end()) {
-                // Two connections can share the same source port and remote IP when their
-                // destination ports differ. Reserve a distinct reflected port for each.
-                FlowTuple reply{INADDR_LOOPBACK, settings.reflection_port,
-                    INADDR_LOOPBACK + 1, tuple.source_port};
-                while (retired_.contains(reply) || by_reply_.contains(reply)) {
-                    if (++reply.destination_port == 0) {
-                        reply.destination_port = 1;
-                    }
-                    if (reply.destination_port == tuple.source_port) {
-                        return Route::drop;
-                    }
-                }
-                auto mapping = std::make_shared<FlowMapping>(tuple, reply, *owner, packet.sequence(), packet.network);
+                auto reply = allocate_reply(settings.reflection_port);
+                if (!reply) return Route::drop;
+                auto mapping = std::make_shared<FlowMapping>(tuple, *reply, *owner, packet.sequence(), packet.network);
                 it = by_original_.emplace(tuple, Entry{mapping, Clock::now()}).first;
-                by_reply_.emplace(reply, tuple);
+                by_reply_.emplace(*reply, tuple);
             }
         }
         if (it == by_original_.end()) {

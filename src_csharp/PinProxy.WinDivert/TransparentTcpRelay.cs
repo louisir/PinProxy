@@ -15,14 +15,14 @@ internal sealed class TransparentTcpRelay : IDisposable
     {
         _settings = settings;
         _flowMap = flowMap;
-        _listener = new TcpListener(IPAddress.Any, settings.ReflectionPort) { ExclusiveAddressUse = true };
+        _listener = new TcpListener(IPAddress.Loopback, settings.ReflectionPort) { ExclusiveAddressUse = true };
         // Bind before opening WinDivert. A port conflict must not redirect any packets.
         _listener.Start(128);
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
     {
-        _settings.Log.Info($"local reflection listener started on 0.0.0.0:{_settings.ReflectionPort}");
+        _settings.Log.Info($"local reflection listener started on 127.0.0.1:{_settings.ReflectionPort}");
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var clients = new List<Task>();
         try

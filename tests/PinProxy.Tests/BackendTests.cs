@@ -13,6 +13,7 @@ internal static class BackendTests
         ("resolves the live TCP owner by all four endpoint fields", FindsOwner),
         ("checks IPv4/TCP lengths and skips fragments", ChecksHeaders),
         ("reflects two selected processes without mixing source ports", ReflectsMultiple),
+        ("loopback reply filter and reverse injection preserve the original interface", ChecksLoopback),
         ("bypasses unselected, unknown, excluded and local traffic", BypassesUnselected),
         ("fresh SYN rechecks the owner and retires stale replies", RechecksOwner),
         ("admits each reflected connection once and keeps active relays", ChecksLifetime),
@@ -142,7 +143,7 @@ internal static class BackendTests
     }
 
     private static FlowTuple Send(TcpRedirector redirector, FlowTuple tuple, PacketAction expected,
-        byte flags = 2, uint sequence = 100)
+        byte flags = 2, uint sequence = 100, uint network = 42)
     {
         var bytes = PacketHeader();
         bytes[33] = flags;
@@ -152,9 +153,15 @@ internal static class BackendTests
         packet.SourcePort = tuple.SourcePort;
         packet.DestinationAddress = tuple.DestinationAddress;
         packet.DestinationPort = tuple.DestinationPort;
-        var address = new WinDivertAddress { Outbound = true };
+        var isReply = tuple.SourceAddress == 0x7F000001;
+        var address = new WinDivertAddress { Outbound = true, IfIdx = isReply ? 1 : network, SubIfIdx = isReply ? 0 : network + 1 };
         Assert.Equal(expected, redirector.Rewrite(packet, ref address));
-        Assert.Equal(expected != PacketAction.Reflect, address.Outbound);
+        Assert.Equal(!isReply || expected != PacketAction.Reflect, address.Outbound);
+        if (isReply && expected == PacketAction.Reflect)
+        {
+            Assert.Equal(network, address.IfIdx);
+            Assert.Equal(network + 1, address.SubIfIdx);
+        }
         if (expected == PacketAction.Pass)
         {
             Assert.Equal(tuple, packet.Tuple);
@@ -169,7 +176,7 @@ internal static class BackendTests
         var second = Original with { DestinationPort = 80 };
         var router = new TcpRedirector(Settings(log), flow => flow == Original ? Selected : Other);
         var firstPeer = Send(router, Original, PacketAction.Reflect);
-        Assert.Equal(new FlowTuple(Original.DestinationAddress, Original.SourcePort, Original.SourceAddress, ReflectionPort), firstPeer);
+        Assert.Equal(new FlowTuple(0x7F000002, Original.SourcePort, 0x7F000001, ReflectionPort), firstPeer);
         var secondPeer = Send(router, second, PacketAction.Reflect);
         Assert.True(firstPeer.SourcePort != secondPeer.SourcePort);
         Assert.Equal(secondPeer, Send(router, second, PacketAction.Reflect));
@@ -177,6 +184,21 @@ internal static class BackendTests
         Assert.Equal(Original.Reverse(), Send(router, firstPeer.Reverse(), PacketAction.Reflect, 0x12));
         Assert.Equal(second.Reverse(), Send(router, secondPeer.Reverse(), PacketAction.Reflect, 0x12));
         Send(router, firstPeer.Reverse() with { SourceAddress = 0xC0A80102 }, PacketAction.Pass, 0x12);
+    }
+
+    private static void ChecksLoopback()
+    {
+        Assert.Equal("outbound and ip and tcp and (!loopback or (loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr == 127.0.0.2 and tcp.SrcPort == 34123))",
+            TcpRedirector.CaptureFilter(34123));
+        using var log = new BackendLog(null);
+        var router = new TcpRedirector(Settings(log), _ => Selected);
+        var other = Original with { SourceAddress = 0xC0A80103, DestinationAddress = 0xCB007108 };
+        var first = Send(router, Original, PacketAction.Reflect, network: 5);
+        var next = Send(router, other, PacketAction.Reflect, network: 8);
+        Assert.True(first.SourcePort != next.SourcePort);
+        Assert.Equal(Original.Reverse(), Send(router, first.Reverse(), PacketAction.Reflect, 0x12, network: 5));
+        Assert.Equal(other.Reverse(), Send(router, next.Reverse(), PacketAction.Reflect, 0x12, network: 8));
+        Send(router, first.Reverse() with { DestinationAddress = 0x7F000003 }, PacketAction.Pass, 0x12);
     }
 
     private static void BypassesUnselected()
@@ -195,7 +217,7 @@ internal static class BackendTests
         owner = new ProcessOwner(100, "PinProxy.exe");
         Send(router, Original, PacketAction.Pass);
         owner = Selected;
-        Send(router, Original with { SourcePort = ReflectionPort }, PacketAction.Pass);
+        Send(router, Original with { SourcePort = ReflectionPort }, PacketAction.Reflect);
         Send(router, Original with { SourcePort = 0 }, PacketAction.Pass);
         Send(router, Original with { DestinationPort = 0 }, PacketAction.Pass);
         Send(router, Original, PacketAction.Pass, 0x10);
@@ -226,8 +248,8 @@ internal static class BackendTests
     private static void ChecksLifetime()
     {
         var flows = new FlowMap();
-        var mapping = flows.Open(Original, Selected, 1)!;
-        var key = new AcceptedKey(mapping.ClientAddress, mapping.RemoteAddress, mapping.PeerPort);
+        var mapping = flows.Open(Original, Selected, 1, 42, 43)!;
+        var key = new AcceptedKey(0x7F000001, 0x7F000002, mapping.PeerPort);
         Assert.False(flows.TryClaim(key with { LocalAddress = 0xC0A80102 }, out _));
         var claims = 0;
         Parallel.For(0, 16, _index =>

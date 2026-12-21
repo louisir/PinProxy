@@ -50,9 +50,13 @@ internal sealed class TcpRedirector
         }
     }
 
+    // WinDivert sees both directions of a loopback flow as outbound.
+    internal static string CaptureFilter(ushort port) =>
+        FormattableString.Invariant($"outbound and ip and tcp and (!loopback or (loopback and ip.SrcAddr == 127.0.0.1 and ip.DstAddr == 127.0.0.2 and tcp.SrcPort == {port}))");
+
     private void DivertLoop(CancellationToken cancellationToken, CancellationToken relayStop, EventWaitHandle? ready)
     {
-        const string filter = "outbound and ip and tcp and !loopback";
+        var filter = CaptureFilter(_settings.ReflectionPort);
         _settings.Log.Info($"opening WinDivert with filter: {filter}");
         var handle = OpenWinDivertWithRetry(filter, cancellationToken);
 
@@ -130,7 +134,7 @@ internal sealed class TcpRedirector
             return PacketAction.Pass;
         }
 
-        if (tuple.SourcePort == _settings.ReflectionPort)
+        if (tuple.SourceAddress == AcceptedKey.Listener && tuple.SourcePort == _settings.ReflectionPort)
         {
             var key = new AcceptedKey(tuple.SourceAddress, tuple.DestinationAddress, tuple.DestinationPort);
             if (!_flowMap.TryGetPeer(key, out var reply))
@@ -147,6 +151,8 @@ internal sealed class TcpRedirector
             packet.DestinationAddress = reply.ClientAddress;
             packet.SourcePort = reply.RemotePort;
             packet.DestinationPort = reply.ClientPort;
+            address.IfIdx = reply.IfIdx;
+            address.SubIfIdx = reply.SubIfIdx;
             address.Outbound = false;
             return PacketAction.Reflect;
         }
@@ -168,7 +174,7 @@ internal sealed class TcpRedirector
                 return PacketAction.Pass;
             }
 
-            mapping = _flowMap.Open(tuple, owner, packet.SequenceNumber);
+            mapping = _flowMap.Open(tuple, owner, packet.SequenceNumber, address.IfIdx, address.SubIfIdx);
             if (mapping is null)
             {
                 _settings.Log.Warn($"no reflection port available for {tuple}");
@@ -182,11 +188,11 @@ internal sealed class TcpRedirector
             return PacketAction.Pass;
         }
 
-        packet.SourceAddress = mapping.RemoteAddress;
-        packet.DestinationAddress = mapping.ClientAddress;
+        packet.SourceAddress = AcceptedKey.Peer;
+        packet.DestinationAddress = AcceptedKey.Listener;
         packet.SourcePort = mapping.PeerPort;
         packet.DestinationPort = _settings.ReflectionPort;
-        address.Outbound = false;
+        address.Outbound = true;
         return PacketAction.Reflect;
     }
 

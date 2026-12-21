@@ -82,6 +82,7 @@ internal static class Program
         if (options.DryRun)
         {
             Console.WriteLine("PinProxy WinDivert backend plan");
+            Console.WriteLine($"Filter: {TcpRedirector.CaptureFilter(settings.ReflectionPort)}");
             Console.WriteLine($"Proxy: {proxy}");
             Console.WriteLine($"Local reflection port: {options.ProxyPort}");
             Console.WriteLine($"Processes: {string.Join(';', processNames)}");
